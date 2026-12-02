@@ -17,6 +17,14 @@ _BLOCKED_ARCHIVE_PREFIXES = (b"PK\x03\x04", b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ"
 _MAX_WARNING_SAMPLES = 25
 
 
+def _skip_ws(text: str, idx: int) -> int:
+    """Advance index past JSON whitespace characters."""
+    length = len(text)
+    while idx < length and text[idx] in " \t\r\n":
+        idx += 1
+    return idx
+
+
 def _sanitize_filename(raw_name: str) -> str:
     """Validate uploaded filename against path traversal and unsupported extensions."""
     if not raw_name or "\x00" in raw_name or "\\" in raw_name or "/" in raw_name:
@@ -167,35 +175,75 @@ class LocalDatasetImporter:
         self, raw_bytes: bytes
     ) -> tuple[list[dict[str, Any]], list[str], int, list[str]]:
         text = self._decode_utf8(raw_bytes)
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise LocalImportError(f"Malformed JSON file: {exc}") from exc
-        if not isinstance(parsed, list):
+        decoder = json.JSONDecoder()
+        idx = _skip_ws(text, 0)
+        if idx >= len(text):
+            raise LocalImportError("Malformed JSON file: empty content.")
+        if text[idx] != "[":
+            try:
+                decoder.raw_decode(text, idx)
+            except json.JSONDecodeError as exc:
+                raise LocalImportError(f"Malformed JSON file: {exc}") from exc
             raise LocalImportError("JSON dataset import must contain a top-level JSON array.")
-        if len(parsed) > self._max_rows:
-            raise LocalImportError(
-                f"JSON dataset row count ({len(parsed)}) exceeds maximum row limit "
-                f"({self._max_rows})."
-            )
+
+        idx = _skip_ws(text, idx + 1)
+        if idx >= len(text):
+            raise LocalImportError("Malformed JSON file: unterminated JSON array.")
+        if text[idx] == "]":
+            if _skip_ws(text, idx + 1) != len(text):
+                raise LocalImportError(
+                    "Malformed JSON file: trailing characters after JSON array."
+                )
+            return [], [], 0, []
 
         records: list[dict[str, Any]] = []
         cols: set[str] = set()
         malformed = 0
         warnings: list[str] = []
-        for idx, item in enumerate(parsed, start=1):
+        elem_idx = 0
+
+        while True:
+            elem_idx += 1
+            try:
+                item, next_idx = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError as exc:
+                raise LocalImportError(f"Malformed JSON file: {exc}") from exc
+
             if not isinstance(item, dict):
                 malformed += 1
                 if len(warnings) < _MAX_WARNING_SAMPLES:
-                    warnings.append(f"JSON element {idx} is not an object.")
+                    warnings.append(f"JSON element {elem_idx} is not an object.")
+            else:
+                if len(records) >= self._max_rows:
+                    raise LocalImportError(
+                        f"JSON exceeds maximum row limit ({self._max_rows})."
+                    )
+                rec = dict(item)
+                cols.update(str(k) for k in rec)
+                rec.setdefault(
+                    "record_id", f"import-{uuid.uuid4().hex[:8]}-{len(records) + 1}"
+                )
+                rec["origin"] = "sourced"
+                records.append(rec)
+
+            idx = _skip_ws(text, next_idx)
+            if idx >= len(text):
+                raise LocalImportError("Malformed JSON file: unterminated JSON array.")
+            if text[idx] == ",":
+                idx = _skip_ws(text, idx + 1)
+                if idx >= len(text) or text[idx] == "]":
+                    raise LocalImportError(
+                        "Malformed JSON file: trailing comma in JSON array."
+                    )
                 continue
-            if len(records) >= self._max_rows:
-                raise LocalImportError(f"JSON exceeds maximum row limit ({self._max_rows}).")
-            rec = dict(item)
-            cols.update(str(k) for k in rec)
-            rec.setdefault("record_id", f"import-{uuid.uuid4().hex[:8]}-{len(records) + 1}")
-            rec["origin"] = "sourced"
-            records.append(rec)
+            if text[idx] == "]":
+                if _skip_ws(text, idx + 1) != len(text):
+                    raise LocalImportError(
+                        "Malformed JSON file: trailing characters after JSON array."
+                    )
+                break
+            raise LocalImportError("Malformed JSON file: expected ',' or ']' in JSON array.")
+
         if malformed > _MAX_WARNING_SAMPLES:
             warnings.append(
                 f"Additional malformed JSON elements omitted (total malformed={malformed})."
@@ -210,7 +258,7 @@ class LocalDatasetImporter:
         cols: set[str] = set()
         malformed = 0
         warnings: list[str] = []
-        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        for line_no, raw_line in enumerate(io.StringIO(text), start=1):
             line = raw_line.strip()
             if not line:
                 continue

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import io
+import json
 import socket
 import uuid
 from collections.abc import Generator
@@ -935,6 +936,7 @@ def test_real_workflow_worker_integration_with_acquired_sources(tmp_path: Path) 
     from app.llm import ModelRouter
     from app.services.workflow_service import (
         InvalidWorkflowTransitionError,
+        WorkflowDecisionRequest,
         WorkflowService,
         WorkflowStartRequest,
     )
@@ -980,6 +982,8 @@ def test_real_workflow_worker_integration_with_acquired_sources(tmp_path: Path) 
         client_factory=_make_mock_client_factory(_media_dl),
     )
 
+    planner_calls = {"count": 0}
+
     class _DeterministicRouter(ModelRouter):
         def __init__(self) -> None:
             pass
@@ -988,9 +992,14 @@ def test_real_workflow_worker_integration_with_acquired_sources(tmp_path: Path) 
             _ = structured
             agent = str((request.metadata or {}).get("agent") or "")
             if agent == "planner":
+                # Pause on initial run before human clarification; proceed after resume.
+                planner_calls["count"] += 1
+                has_clarification = planner_calls["count"] > 1
                 parsed: dict[str, Any] = {
-                    "needs_clarification": False,
-                    "clarification_questions": [],
+                    "needs_clarification": not has_clarification,
+                    "clarification_questions": (
+                        [] if has_clarification else ["Confirm target domain"]
+                    ),
                     "recommended_schema_id": "qa-pairs",
                     "recommended_schema_version": "v1",
                     "recommended_template_id": "qa-pairs",
@@ -1107,8 +1116,26 @@ def test_real_workflow_worker_integration_with_acquired_sources(tmp_path: Path) 
         )
         assert wf_run.acquired_source_item_ids == [str(acq_item_id)]
 
-    # Execute via real WorkflowWorker
+    # Execute initial pass -> pauses in waiting_for_input with acquired_source_item_ids persisted
     asyncio.run(worker.execute_workflow_run(wf_run.id))
+
+    with sf() as db:
+        paused = db.get(WorkflowRun, wf_run.id)
+        assert paused is not None
+        assert paused.status.value == "waiting_for_input"
+        assert paused.acquired_source_item_ids == [str(acq_item_id)]
+        WorkflowService(db=db, worker=worker).supply_decision(
+            wf_run.id, WorkflowDecisionRequest(decision={"note": "proceed"})
+        )
+
+    # Simulate worker restart/resume with a brand-new WorkflowWorker instance
+    worker_restarted = WorkflowWorker(
+        settings=wf_settings,
+        session_factory=sf,
+        model_router_factory=_DeterministicRouter,
+        enable_polling=False,
+    )
+    asyncio.run(worker_restarted.execute_workflow_run(wf_run.id))
 
     with sf() as db:
         persisted = db.get(WorkflowRun, wf_run.id)
@@ -1124,6 +1151,22 @@ def test_real_workflow_worker_integration_with_acquired_sources(tmp_path: Path) 
         synth_runs = [a for a in persisted.agent_runs if a.agent_name == "synthesizer"]
         assert len(synth_runs) == 1
         assert synth_runs[0].output_summary["accepted_count"] == 1
+
+        # Verify exported record forces origin="synthetic" even when model returned "sourced"
+        export_res = (persisted.output_summary or {}).get("export_result") or {}
+        jsonl_files = [
+            p["relative_path"]
+            for p in (export_res.get("exported_files") or [])
+            if str(p.get("relative_path", "")).endswith(".jsonl")
+        ]
+        assert jsonl_files, f"Expected exported jsonl file in {export_res}"
+        exported_lines = [
+            json.loads(line)
+            for line in storage.read_file(proj.slug, jsonl_files[0]).decode("utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(exported_lines) == 1
+        assert exported_lines[0]["origin"] == "synthetic"
 
     engine.dispose()
 
@@ -1241,5 +1284,370 @@ def test_acquisition_storage_db_compensation_and_parser_limits(tmp_path: Path) -
     parsed_bad = importer.parse_bytes(filename="bad_many.jsonl", raw_bytes=many_bad_jsonl)
     assert parsed_bad.malformed_row_count == 40
     assert len(parsed_bad.warnings) == 26  # 25 samples + 1 summary line
+
+
+def test_real_socket_absolute_download_deadline_and_dns_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real socket tests prove hard wall-clock deadline across stalls, trickles, and redirects."""
+    import socket as pysocket
+    import threading
+    import time
+
+    from app.acquisition import security as sec_mod
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    # Allow 127.0.0.1 only for this local socket harness (never weakened in production).
+    monkeypatch.setattr(sec_mod, "_is_forbidden_ip", lambda _ip: False)
+
+    def _local_dns(host: str, port: int) -> list[Any]:
+        return [(pysocket.AF_INET, pysocket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    def _serve_once(handler: Any) -> tuple[int, threading.Thread]:
+        srv = pysocket.socket(pysocket.AF_INET, pysocket.SOCK_STREAM)
+        srv.setsockopt(pysocket.SOL_SOCKET, pysocket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = int(srv.getsockname()[1])
+
+        def _run() -> None:
+            try:
+                srv.settimeout(3.0)
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        break
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2.0)
+                        try:
+                            req = conn.recv(4096)
+                        except OSError:
+                            continue
+                        if not handler(conn, req):
+                            break
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return port, t
+
+    # 1. Stall before first body chunk
+    def _stall_before_body(conn: pysocket.socket, _req: bytes) -> bool:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n")
+        time.sleep(1.5)
+        return False
+
+    port1, t1 = _serve_once(_stall_before_body)
+    dl = SafeHttpDownloader(
+        connect_timeout=5.0,
+        read_timeout=5.0,
+        total_timeout=0.25,
+        dns_resolver=_local_dns,
+    )
+    t0 = time.monotonic()
+    with pytest.raises(DownloadIntegrityError, match="wall-clock deadline"):
+        dl.download_to_temp(
+            f"http://example.com:{port1}/stall1.png",
+            allowed_hosts={"example.com"},
+            allow_http=True,
+        )
+    assert time.monotonic() - t0 < 0.9
+    assert list(tmp_path.glob("adb_acq_*.part")) == []
+    t1.join(timeout=2.0)
+
+    # 2. Stall between chunks
+    def _stall_between_chunks(conn: pysocket.socket, _req: bytes) -> bool:
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\n\r\nhello"
+        )
+        time.sleep(1.5)
+        return False
+
+    port2, t2 = _serve_once(_stall_between_chunks)
+    t0 = time.monotonic()
+    with pytest.raises(DownloadIntegrityError, match="wall-clock deadline"):
+        dl.download_to_temp(
+            f"http://example.com:{port2}/stall2.png",
+            allowed_hosts={"example.com"},
+            allow_http=True,
+        )
+    assert time.monotonic() - t0 < 0.9
+    assert list(tmp_path.glob("adb_acq_*.part")) == []
+    t2.join(timeout=2.0)
+
+    # 3. Slow trickle cannot extend total duration
+    def _slow_trickle(conn: pysocket.socket, _req: bytes) -> bool:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 50\r\n\r\n")
+        for _ in range(30):
+            try:
+                conn.sendall(b"x")
+            except OSError:
+                break
+            time.sleep(0.05)
+        return False
+
+    port3, t3 = _serve_once(_slow_trickle)
+    t0 = time.monotonic()
+    with pytest.raises(DownloadIntegrityError, match="wall-clock deadline"):
+        dl.download_to_temp(
+            f"http://example.com:{port3}/trickle.png",
+            allowed_hosts={"example.com"},
+            allow_http=True,
+        )
+    assert time.monotonic() - t0 < 0.9
+    assert list(tmp_path.glob("adb_acq_*.part")) == []
+    t3.join(timeout=2.0)
+
+    # 4. Redirect cannot reset the original absolute deadline
+    def _slow_redirect(conn: pysocket.socket, req: bytes) -> bool:
+        if b"GET /start" in req:
+            time.sleep(0.15)
+            conn.sendall(
+                b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n"
+            )
+            return True
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n")
+        time.sleep(1.0)
+        return False
+
+    port4, t4 = _serve_once(_slow_redirect)
+    dl_redir = SafeHttpDownloader(
+        connect_timeout=5.0,
+        read_timeout=5.0,
+        total_timeout=0.30,
+        dns_resolver=_local_dns,
+    )
+    t0 = time.monotonic()
+    with pytest.raises(DownloadIntegrityError, match="wall-clock deadline"):
+        dl_redir.download_to_temp(
+            f"http://example.com:{port4}/start",
+            allowed_hosts={"example.com"},
+            allow_http=True,
+        )
+    assert time.monotonic() - t0 < 0.9
+    assert list(tmp_path.glob("adb_acq_*.part")) == []
+    t4.join(timeout=2.0)
+
+    # 5. Bounded DNS resolution timeout
+    def _slow_dns(_host: str, _port: int) -> list[Any]:
+        time.sleep(1.0)
+        return _local_dns("example.com", 443)
+
+    dl_dns = SafeHttpDownloader(
+        connect_timeout=0.12,
+        read_timeout=1.0,
+        total_timeout=0.12,
+        dns_resolver=_slow_dns,
+    )
+    t0 = time.monotonic()
+    with pytest.raises(SSRFProtectionError, match="DNS resolution timed out"):
+        dl_dns.download_to_temp("https://example.com/slowdns.png", allowed_hosts={"example.com"})
+    assert time.monotonic() - t0 < 0.6
+
+
+def test_incremental_json_parser_stops_at_excess_and_preserves_warnings() -> None:
+    """JSON parser stops at first excess valid record and counts malformed before/after max."""
+    importer = LocalDatasetImporter(max_bytes=1024 * 1024, max_rows=3)
+
+    # 4th valid record triggers limit BEFORE the trailing invalid JSON syntax is ever parsed.
+    payload_with_broken_tail = (
+        b'[ "bad-before", {"a": 1}, {"a": 2}, {"a": 3}, "bad-after", {"a": 4}, {BROKEN_TAIL '
+    )
+    with pytest.raises(LocalImportError, match="exceeds maximum row limit"):
+        importer.parse_bytes(filename="stop_early.json", raw_bytes=payload_with_broken_tail)
+
+    # Exactly max_rows valid records with 30 malformed elements before & after max -> 25+1 warnings.
+    elements = [json.dumps(f"bad-{i}") for i in range(15)]
+    elements.extend([json.dumps({"a": 1}), json.dumps({"a": 2}), json.dumps({"a": 3})])
+    elements.extend([json.dumps(f"bad-after-{i}") for i in range(15)])
+    valid_with_malformed = ("[" + ",".join(elements) + "]").encode("utf-8")
+    parsed = importer.parse_bytes(filename="warnings.json", raw_bytes=valid_with_malformed)
+    assert len(parsed.records) == 3
+    assert parsed.malformed_row_count == 30
+    assert len(parsed.warnings) == 26
+    assert all(r["origin"] == "sourced" for r in parsed.records)
+
+
+def test_per_item_cleanup_failure_persists_recoverable_errors(tmp_path: Path) -> None:
+    """Per-item storage & cleanup failures persist recoverable paths and protect earlier items."""
+    from app.database.models.acquisition import AcquiredSourceItem
+
+    settings = Settings(adb_workspace_root=tmp_path, rate_limit_enabled=False)
+    settings.resolved_projects_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'cleanup.db'}")
+    Base.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    storage = StorageService(LocalStorage(settings.resolved_projects_dir))
+
+    def _ov_search(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result_count": 2,
+                "results": [
+                    {
+                        "id": "ok-1",
+                        "title": "OK Item",
+                        "url": "https://upload.wikimedia.org/ok1.png",
+                        "filetype": "image/png",
+                    },
+                    {
+                        "id": "fail-2",
+                        "title": "Fail Item",
+                        "url": "https://upload.wikimedia.org/fail2.png",
+                        "filetype": "image/png",
+                    },
+                ],
+            },
+        )
+
+    def _media_dl(req: httpx.Request) -> httpx.Response:
+        body = b"ok-bytes-1" if "ok1" in str(req.url) else b"fail-bytes-2"
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"Content-Type": "image/png", "Content-Length": str(len(body))},
+        )
+
+    registry = ProviderRegistry()
+    registry.register(OpenverseProvider(client_factory=_make_mock_client_factory(_ov_search)))
+    downloader = SafeHttpDownloader(
+        dns_resolver=_public_dns, client_factory=_make_mock_client_factory(_media_dl)
+    )
+
+    with sf() as db:
+        proj = ProjectService(db=db, storage=storage).create_project(
+            ProjectCreateRequest(name="Cleanup Proj", category="qa")
+        )
+        svc = AcquisitionService(
+            db=db, storage=storage, settings=settings, registry=registry, downloader=downloader
+        )
+        s_res = svc.search_sources(
+            project_id=proj.id,
+            request=SourceSearchRequest(provider="openverse", query="q"),
+        )
+        assert s_res.search_id is not None
+
+        orig_save = storage.save_file
+
+        # 1. Asset succeeds, provenance fails, cleanup succeeds
+        def _fail_prov_only(
+            project_slug: str, relative_path: str, content: bytes | str, *, overwrite: bool = False
+        ) -> Any:
+            if relative_path.endswith(".provenance.json"):
+                raise OSError("prov write failed")
+            return orig_save(project_slug, relative_path, content, overwrite=overwrite)
+
+        storage.save_file = _fail_prov_only  # type: ignore[method-assign]
+        run_clean = svc.acquire_selected(
+            project_id=proj.id,
+            provider_id="openverse",
+            search_id=s_res.search_id,
+            selected_provider_item_ids=["fail-2"],
+        )
+        storage.save_file = orig_save  # type: ignore[method-assign]
+        assert run_clean.status == "failed"
+        assert run_clean.failed_count == 1
+        assert any("prov write failed" in e for e in run_clean.error_summary)
+        assert not any("Cleanup required" in e for e in run_clean.error_summary)
+        # Asset created before provenance failure was cleaned up
+        non_manifest_items = [
+            f
+            for f in storage.list_files(proj.slug, f"01_research/acquisitions/{run_clean.id}/items")
+        ]
+        assert non_manifest_items == []
+
+        # 2. Item 1 succeeds; Item 2 asset succeeds, provenance fails, AND cleanup fails
+        def _fail_second_prov(
+            project_slug: str, relative_path: str, content: bytes | str, *, overwrite: bool = False
+        ) -> Any:
+            if (
+                relative_path.endswith(".provenance.json")
+                and isinstance(content, str)
+                and "fail-2" in content
+            ):
+                raise OSError("disk io error")
+            return orig_save(project_slug, relative_path, content, overwrite=overwrite)
+
+        orig_delete = storage._backend.delete_file
+
+        def _fail_delete(_project_slug: str, _rel: str) -> None:
+            raise OSError("unlink denied")
+
+        storage.save_file = _fail_second_prov  # type: ignore[method-assign]
+        storage._backend.delete_file = _fail_delete  # type: ignore[method-assign]
+        run_partial = svc.acquire_selected(
+            project_id=proj.id,
+            provider_id="openverse",
+            search_id=s_res.search_id,
+            selected_provider_item_ids=["ok-1", "fail-2"],
+        )
+        storage.save_file = orig_save  # type: ignore[method-assign]
+        storage._backend.delete_file = orig_delete  # type: ignore[method-assign]
+
+        assert run_partial.status == "needs_review"
+        assert run_partial.acquired_count == 1
+        assert run_partial.failed_count == 1
+        assert any(
+            "Storage failure for fail-2: disk io error" in e for e in run_partial.error_summary
+        )
+        cleanup_errors = [
+            e for e in run_partial.error_summary if "Cleanup required for fail-2" in e
+        ]
+        assert len(cleanup_errors) == 1
+        assert f"01_research/acquisitions/{run_partial.id}/items/" in cleanup_errors[0]
+
+        # Persisted item & manifest both retain cleanup failure path
+        failed_item = (
+            db.query(AcquiredSourceItem)
+            .filter(
+                AcquiredSourceItem.acquisition_run_id == run_partial.id,
+                AcquiredSourceItem.provider_item_id == "fail-2",
+            )
+            .one()
+        )
+        assert failed_item.error_message is not None
+        assert "Cleanup required for fail-2" in failed_item.error_message
+        assert run_partial.manifest_path is not None
+        manifest_data = json.loads(
+            storage.read_file(proj.slug, run_partial.manifest_path).decode("utf-8")
+        )
+        assert any("Cleanup required for fail-2" in e for e in manifest_data["errors"])
+
+        # Successful earlier item ok-1 remains intact on disk
+        ok_item = (
+            db.query(AcquiredSourceItem)
+            .filter(
+                AcquiredSourceItem.acquisition_run_id == run_partial.id,
+                AcquiredSourceItem.provider_item_id == "ok-1",
+            )
+            .one()
+        )
+        assert ok_item.relative_storage_path is not None
+        assert storage.read_file(proj.slug, ok_item.relative_storage_path) == b"ok-bytes-1"
+
+        # 3. DB commit failure on a new run cleans only files created by that run, preserving ok-1
+        s_res2 = svc.search_sources(
+            project_id=proj.id,
+            request=SourceSearchRequest(provider="openverse", query="q2"),
+        )
+        assert s_res2.search_id is not None
+        orig_commit = db.commit
+        db.commit = lambda: (_ for _ in ()).throw(RuntimeError("commit failed"))  # type: ignore[method-assign]
+        with pytest.raises(Exception, match="rolled back"):
+            svc.acquire_selected(
+                project_id=proj.id,
+                provider_id="openverse",
+                search_id=s_res2.search_id,
+                selected_provider_item_ids=["fail-2"],
+            )
+        db.commit = orig_commit  # type: ignore[method-assign]
+        assert storage.read_file(proj.slug, ok_item.relative_storage_path) == b"ok-bytes-1"
+
+    engine.dispose()
 
     engine.dispose()

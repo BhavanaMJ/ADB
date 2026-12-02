@@ -436,10 +436,27 @@ class AcquisitionService:
                 )
                 item_created_paths.append(prov_rel)
             except Exception as exc:
-                _rollback_created_files(self._storage, slug, item_created_paths)
+                cleanup_failures = _rollback_created_files(
+                    self._storage, slug, item_created_paths
+                )
                 run.failed_count += 1
                 msg = f"Storage failure for {item.provider_item_id}: {exc}"
                 errors.append(msg)
+                item_err = str(exc)
+                if cleanup_failures:
+                    for failed_rel in cleanup_failures:
+                        logger.error(
+                            "Per-item cleanup failed project_id=%s run_id=%s path=%s",
+                            project_id,
+                            run.id,
+                            failed_rel,
+                        )
+                    cleanup_msg = (
+                        f"Cleanup required for {item.provider_item_id}; "
+                        f"remaining paths: {', '.join(cleanup_failures)}"
+                    )
+                    errors.append(cleanup_msg)
+                    item_err = f"{item_err} | {cleanup_msg}"
                 self._repo.add_item(
                     AcquiredSourceItem(
                         project_id=project_id,
@@ -449,7 +466,7 @@ class AcquisitionService:
                         title=item.title,
                         acquisition_status=AcquisitionStatus.FAILED.value,
                         license_evidence_status=item.license_evidence.license_evidence_status.value,
-                        error_message=str(exc),
+                        error_message=item_err,
                     )
                 )
                 continue
@@ -531,6 +548,13 @@ class AcquisitionService:
                 self._storage, slug, run_created_paths
             )
             if cleanup_failures:
+                for failed_rel in cleanup_failures:
+                    logger.error(
+                        "Run rollback cleanup failed project_id=%s run_id=%s path=%s",
+                        project_id,
+                        run.id,
+                        failed_rel,
+                    )
                 raise AcquisitionError(
                     f"Acquisition commit/manifest failed ({exc}) and cleanup failed for "
                     f"paths {cleanup_failures}."
