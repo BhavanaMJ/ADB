@@ -6,7 +6,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.agents import AgentDescriptor, list_agent_descriptors
+from app.auth.dependencies import (
+    ALL_PROJECT_ROLES,
+    CONTRIBUTE_ROLES,
+    get_current_user,
+    require_project_role,
+)
 from app.core.config import Settings, get_settings
+from app.database.models.auth import User
 from app.database.session import get_db
 from app.registries import (
     DatasetSchemaDefinition,
@@ -44,7 +51,7 @@ def get_workflow_service(
     response_model=list[AgentDescriptor],
     summary="List registered agents and capabilities",
 )
-def list_agents() -> list[AgentDescriptor]:
+def list_agents(_actor: User = Depends(get_current_user)) -> list[AgentDescriptor]:
     """Return descriptors for all eight canonical ADB agents."""
     return list_agent_descriptors()
 
@@ -55,6 +62,7 @@ def list_agents() -> list[AgentDescriptor]:
     summary="List available dataset templates",
 )
 def list_templates(
+    _actor: User = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> list[DatasetTemplateMetadata]:
     """Discover and return all dataset templates from dataset_templates/."""
@@ -69,6 +77,7 @@ def list_templates(
     summary="List registered dataset schemas and versions",
 )
 def list_schemas(
+    _actor: User = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> list[DatasetSchemaDefinition]:
     """Discover and return all registered dataset schemas from schemas/."""
@@ -85,6 +94,7 @@ def list_schemas(
 def start_project_workflow(
     project_id: uuid.UUID,
     payload: WorkflowStartRequest,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> WorkflowRunResponse:
     """Enqueue a LangGraph dataset workflow for background execution."""
@@ -103,6 +113,7 @@ def start_project_workflow(
 )
 def list_project_workflows(
     project_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> list[WorkflowRunResponse]:
     """List all workflow runs belonging to a project."""
@@ -119,6 +130,7 @@ def list_project_workflows(
 )
 def get_workflow(
     workflow_run_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> WorkflowRunDetailResponse:
     """Retrieve full execution details for a workflow run."""
@@ -135,6 +147,7 @@ def get_workflow(
 )
 def get_workflow_agents(
     workflow_run_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> list[AgentRunResponse]:
     """Retrieve per-agent execution records for a workflow run."""
@@ -151,6 +164,7 @@ def get_workflow_agents(
 )
 def cancel_workflow(
     workflow_run_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> WorkflowRunResponse:
     """Request workflow cancellation."""
@@ -170,6 +184,7 @@ def cancel_workflow(
 def supply_workflow_decision(
     workflow_run_id: uuid.UUID,
     payload: WorkflowDecisionRequest,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> WorkflowRunResponse:
     """Resume a workflow paused in waiting_for_input status."""

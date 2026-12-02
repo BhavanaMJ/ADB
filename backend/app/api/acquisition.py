@@ -26,8 +26,15 @@ from app.acquisition.models import (
     SourceSearchResult,
 )
 from app.acquisition.service import AcquisitionService
+from app.auth.dependencies import (
+    ALL_PROJECT_ROLES,
+    CONTRIBUTE_ROLES,
+    get_current_user,
+    require_project_role,
+)
 from app.core.config import Settings, get_settings
 from app.database.models.acquisition import AcquiredSourceItem, AcquisitionRun
+from app.database.models.auth import User
 from app.database.repositories.acquisition_repository import AcquisitionRepository
 from app.database.repositories.project_repository import ProjectRepository
 from app.database.session import get_db
@@ -175,6 +182,7 @@ def _require_project_exists(db: Session, project_id: uuid.UUID) -> None:
     summary="List registered source discovery providers",
 )
 def list_acquisition_providers(
+    _actor: User = Depends(get_current_user),
     service: AcquisitionService = Depends(get_acquisition_service),
 ) -> list[ProviderDescriptor]:
     """Return all registered source discovery providers and capabilities."""
@@ -189,6 +197,7 @@ def list_acquisition_providers(
 def search_sources(
     project_id: uuid.UUID,
     payload: SourceSearchRequest,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     db: Session = Depends(get_db),
     service: AcquisitionService = Depends(get_acquisition_service),
 ) -> SourceSearchResult:
@@ -218,6 +227,7 @@ def search_sources(
 def get_search_session(
     project_id: uuid.UUID,
     search_id: str,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     db: Session = Depends(get_db),
     service: AcquisitionService = Depends(get_acquisition_service),
 ) -> SourceSearchResult:
@@ -238,6 +248,7 @@ def get_search_session(
 def create_acquisition_run(
     project_id: uuid.UUID,
     payload: AcquireRunRequest,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     db: Session = Depends(get_db),
     service: AcquisitionService = Depends(get_acquisition_service),
 ) -> AcquisitionRunDetailResponse:
@@ -274,6 +285,7 @@ def list_acquisition_runs(
     project_id: uuid.UUID,
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[AcquisitionRunResponse]:
     """List persisted acquisition runs for a project."""
@@ -292,6 +304,7 @@ def list_acquisition_runs(
 def get_acquisition_run(
     project_id: uuid.UUID,
     run_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     db: Session = Depends(get_db),
 ) -> AcquisitionRunDetailResponse:
     """Return a single acquisition run and its item records."""
@@ -319,6 +332,7 @@ def list_acquired_items(
     status_filter: str | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     db: Session = Depends(get_db),
 ) -> list[AcquiredSourceItemResponse]:
     """List persisted acquired source items for a project."""
@@ -337,6 +351,7 @@ def list_acquired_items(
 def get_acquired_item(
     project_id: uuid.UUID,
     item_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     db: Session = Depends(get_db),
 ) -> AcquiredSourceItemResponse:
     """Return details for a single acquired source item."""
@@ -358,6 +373,7 @@ def get_acquired_item(
 def get_acquired_item_provenance(
     project_id: uuid.UUID,
     item_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     db: Session = Depends(get_db),
 ) -> Any:
     """Return immutable provenance metadata for an acquired source item."""
@@ -380,6 +396,7 @@ def get_acquired_item_provenance(
 def import_local_dataset(
     project_id: uuid.UUID,
     payload: LocalImportRequest,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     db: Session = Depends(get_db),
     service: AcquisitionService = Depends(get_acquisition_service),
     settings: Settings = Depends(get_settings),

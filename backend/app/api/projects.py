@@ -15,6 +15,16 @@ from app.api.schemas import (
     ProjectStorageResponse,
     ProjectUpdateRequest,
 )
+from app.auth.dependencies import (
+    ALL_PROJECT_ROLES,
+    CONTRIBUTE_ROLES,
+    OWNER_ROLES,
+    get_current_user,
+    require_authenticated_mutation,
+    require_project_role,
+)
+from app.auth.service import AuthService
+from app.database.models.auth import User
 from app.database.models.project import ProjectStatus
 from app.database.session import get_db
 from app.services.project_service import (
@@ -45,11 +55,15 @@ def get_project_service(
 )
 def create_project(
     payload: ProjectCreateRequest,
+    current_user: User = Depends(require_authenticated_mutation),
+    db: Session = Depends(get_db),
     service: ProjectService = Depends(get_project_service),
 ) -> ProjectResponse:
     """Create a project record and corresponding local filesystem workspace."""
     try:
-        return service.create_project(payload)
+        created = service.create_project(payload)
+        AuthService(db).ensure_creator_ownership(project_id=created.id, user_id=current_user.id)
+        return created
     except InvalidSlugError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -71,10 +85,15 @@ def list_projects(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     project_status: ProjectStatus | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
     service: ProjectService = Depends(get_project_service),
 ) -> PaginatedProjectsResponse:
     """List projects ordered by creation date descending."""
-    return service.list_projects(page=page, page_size=page_size, status=project_status)
+    allowed = AuthService(db).get_user_project_ids(current_user)
+    return service.list_projects(
+        page=page, page_size=page_size, status=project_status, allowed_project_ids=allowed
+    )
 
 
 @router.get(
@@ -84,6 +103,7 @@ def list_projects(
 )
 def get_project(
     project_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> ProjectResponse:
     """Retrieve a single project by UUID."""
@@ -101,6 +121,7 @@ def get_project(
 def update_project(
     project_id: uuid.UUID,
     payload: ProjectUpdateRequest,
+    _actor: User = Depends(require_project_role(OWNER_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> ProjectResponse:
     """Update mutable project fields."""
@@ -119,6 +140,7 @@ def delete_project(
     project_id: uuid.UUID,
     confirm: bool = Query(default=False, description="Explicit confirmation for permanent delete"),
     archive: bool = Query(default=False, description="Archive workspace instead of deleting"),
+    _actor: User = Depends(require_project_role(OWNER_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> ProjectDeleteResponse:
     """Delete or archive a project with explicit human confirmation."""
@@ -139,6 +161,7 @@ def delete_project(
 def create_specification(
     project_id: uuid.UUID,
     payload: DatasetSpecCreateRequest,
+    _actor: User = Depends(require_project_role(CONTRIBUTE_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> DatasetSpecResponse:
     """Create a new versioned dataset specification without overwriting earlier versions."""
@@ -155,6 +178,7 @@ def create_specification(
 )
 def list_specifications(
     project_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> list[DatasetSpecResponse]:
     """List all specification versions for a project."""
@@ -172,6 +196,7 @@ def list_specifications(
 def get_specification(
     project_id: uuid.UUID,
     specification_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> DatasetSpecResponse:
     """Retrieve a single dataset specification by UUID."""
@@ -188,6 +213,7 @@ def get_specification(
 )
 def get_project_storage(
     project_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ProjectService = Depends(get_project_service),
 ) -> ProjectStorageResponse:
     """Return workspace storage usage and file listing."""

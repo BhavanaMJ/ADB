@@ -30,7 +30,7 @@ class ReviewCaseCreateRequest(BaseModel):
     workflow_run_id: str = Field(min_length=1)
     export_version: int = Field(ge=1)
     intended_use: IntendedUse = "internal_evaluation"
-    operator_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(default="", max_length=128)
     assigned_reviewer: str | None = Field(default=None, max_length=128)
     force_new_cycle: bool = False
 
@@ -38,7 +38,7 @@ class ReviewCaseCreateRequest(BaseModel):
 class QualityDecisionRequest(BaseModel):
     """Record a human quality review decision."""
 
-    operator_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(default="", max_length=128)
     decision: QualityDecisionValue
     rationale: str = Field(default="", max_length=4000)
     evidence_references: list[str] = Field(default_factory=list)
@@ -58,14 +58,14 @@ class SingleRightsDecisionInput(BaseModel):
 class RightsDecisionsRequest(BaseModel):
     """Batch of per-source rights decisions for a review case."""
 
-    operator_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(default="", max_length=128)
     decisions: list[SingleRightsDecisionInput] = Field(min_length=1)
 
 
 class ChatGPTFindingDispositionRequest(BaseModel):
     """Human disposition for imported ChatGPT review findings."""
 
-    operator_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(default="", max_length=128)
     finding_index: int = Field(ge=0)
     disposition: ChatGPTFindingDisposition
     rationale: str = Field(min_length=1, max_length=4000)
@@ -74,7 +74,7 @@ class ChatGPTFindingDispositionRequest(BaseModel):
 class ReleaseApprovalRequest(BaseModel):
     """Explicit human release approval request for a review case."""
 
-    operator_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(default="", max_length=128)
     rationale: str = Field(min_length=1, max_length=4000)
     confirm_legal_disclaimer_acknowledged: bool = True
 
@@ -82,7 +82,7 @@ class ReleaseApprovalRequest(BaseModel):
 class ReleaseWithdrawRequest(BaseModel):
     """Record a withdrawal of an existing release record without deleting evidence."""
 
-    operator_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(default="", max_length=128)
     reason: str = Field(min_length=1, max_length=4000)
 
 

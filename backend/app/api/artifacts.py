@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import (
+    ALL_PROJECT_ROLES,
+    REVIEW_OR_CONTRIBUTE_ROLES,
+    REVIEW_ROLES,
+    require_project_role,
+)
 from app.database.models import ArtifactType, WorkflowStatus
+from app.database.models.auth import User
 from app.database.repositories import WorkflowRepository
 from app.database.session import get_db
 from app.exporting import (
@@ -104,6 +111,7 @@ def get_artifact_service(
 )
 def list_project_artifacts(
     project_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> list[DatasetArtifactResponse]:
     """Return all DatasetArtifact records belonging to a project."""
@@ -121,6 +129,7 @@ def list_project_artifacts(
 )
 def get_artifact(
     artifact_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> DatasetArtifactResponse:
     """Retrieve metadata for a single DatasetArtifact."""
@@ -137,6 +146,7 @@ def get_artifact(
 )
 def download_artifact(
     artifact_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> Response:
     """Download an artifact safely after verifying SHA-256 against the stored checksum."""
@@ -166,6 +176,7 @@ def download_artifact(
 )
 def get_workflow_quality(
     workflow_run_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> WorkflowQualityResponse:
     """Return workflow-scoped validation and deduplication reports."""
@@ -183,6 +194,7 @@ def get_workflow_quality(
 )
 def get_workflow_benchmark(
     workflow_run_id: uuid.UUID,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> WorkflowBenchmarkResponse:
     """Return workflow-scoped benchmark and dataset profile reports."""
@@ -201,6 +213,7 @@ def get_workflow_benchmark(
 def get_workflow_exports(
     workflow_run_id: uuid.UUID,
     export_version: int | None = None,
+    _actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> WorkflowExportsResponse:
     """Return workflow-scoped export manifest, review status, and artifacts."""
@@ -221,6 +234,7 @@ def get_workflow_exports(
 def import_workflow_review_result(
     workflow_run_id: uuid.UUID,
     payload: dict[str, Any],
+    _actor: User = Depends(require_project_role(REVIEW_OR_CONTRIBUTE_ROLES)),
     db: Session = Depends(get_db),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> ImportedReviewEnvelope:
@@ -260,10 +274,12 @@ def import_workflow_review_result(
 def accept_workflow_review_result(
     workflow_run_id: uuid.UUID,
     payload: ReviewAcceptanceRequest,
+    actor: User = Depends(require_project_role(REVIEW_ROLES)),
     db: Session = Depends(get_db),
     service: ArtifactService = Depends(get_artifact_service),
 ) -> ReviewAcceptanceRecord:
     """Record explicit operator acceptance of an imported ChatGPT review result."""
+    payload = payload.model_copy(update={"operator_id": actor.username})
     run = WorkflowRepository(db).get_by_id(workflow_run_id)
     if run is None:
         raise HTTPException(

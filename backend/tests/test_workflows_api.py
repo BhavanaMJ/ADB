@@ -18,6 +18,7 @@ from app.services.project_service import ProjectService
 from app.services.workflow_service import WorkflowService
 from app.storage.local_storage import LocalStorage
 from app.storage.storage_service import StorageService
+from tests.auth_helpers import authenticate_client_as_admin
 from worker import WorkflowWorker
 
 
@@ -74,6 +75,7 @@ def workflow_api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_workflow_service] = override_get_workflow_service
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, session_factory)
         yield client
 
 
@@ -292,6 +294,7 @@ async def test_clarification_decision_and_resume_lifecycle(tmp_path: Path) -> No
     app.dependency_overrides[get_workflow_service] = override_get_workflow_service
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, session_factory)
         proj = client.post(
             "/api/v1/projects",
             json={"name": "Clarify Proj", "category": "qa"},

@@ -59,10 +59,17 @@ class ProjectRepository:
         offset: int = 0,
         limit: int = 20,
         status: ProjectStatus | None = None,
+        allowed_project_ids: list[uuid.UUID] | None = None,
     ) -> tuple[list[Project], int]:
         """Return a page of projects ordered by creation time descending and total count."""
         base_stmt = select(Project)
         count_stmt = select(func.count(Project.id))
+
+        if allowed_project_ids is not None:
+            if not allowed_project_ids:
+                return [], 0
+            base_stmt = base_stmt.where(Project.id.in_(allowed_project_ids))
+            count_stmt = count_stmt.where(Project.id.in_(allowed_project_ids))
 
         if status is not None:
             base_stmt = base_stmt.where(Project.status == status)

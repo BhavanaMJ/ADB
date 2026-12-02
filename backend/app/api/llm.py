@@ -8,7 +8,9 @@ from app.api.schemas import (
     LLMProvidersResponse,
     LLMProviderSummary,
 )
+from app.auth.dependencies import get_current_user, require_authenticated_mutation
 from app.core.config import Settings, get_settings
+from app.database.models.auth import User
 from app.llm import ModelRouter, get_model_router
 
 router = APIRouter(prefix="/llm", tags=["llm"])
@@ -20,6 +22,7 @@ router = APIRouter(prefix="/llm", tags=["llm"])
     summary="Run health checks across configured LLM providers",
 )
 async def check_llm_health(
+    _actor: User = Depends(require_authenticated_mutation),
     llm_router: ModelRouter = Depends(get_model_router),
 ) -> LLMHealthCheckResponse:
     """Check connectivity and readiness of OpenRouter and Ollama."""
@@ -33,6 +36,7 @@ async def check_llm_health(
     summary="List configured LLM providers and cost-control flags",
 )
 def list_llm_providers(
+    _actor: User = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> LLMProvidersResponse:
     """Return provider configuration summaries without exposing secrets."""
@@ -64,6 +68,7 @@ def list_llm_providers(
     summary="List available models from configured LLM providers",
 )
 async def list_llm_models(
+    _actor: User = Depends(get_current_user),
     llm_router: ModelRouter = Depends(get_model_router),
 ) -> LLMModelsResponse:
     """Return normalized model metadata across available providers."""

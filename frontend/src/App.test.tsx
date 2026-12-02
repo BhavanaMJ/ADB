@@ -12,6 +12,28 @@ function mockFetch(routes: Record<string, unknown>, failProjects = false) {
     const url = typeof input === "string" ? input : input.toString();
     const method = init?.method ?? "GET";
 
+    if (url.endsWith("/api/v1/auth/me")) {
+      return {
+        ok: true,
+        json: async () => ({
+          user: {
+            id: "u-admin",
+            username: "admin",
+            email: "admin@example.com",
+            display_name: "Admin",
+            system_role: "ADMIN",
+            is_active: true,
+            must_reset_password: false,
+            created_at: "2026-12-02T00:00:00Z",
+          },
+          csrf_token: "csrf-test",
+          expires_at: "2026-12-03T00:00:00Z",
+        }),
+      } as Response;
+    }
+    if (url.endsWith("/api/v1/auth/users") || url.includes("/memberships")) {
+      return { ok: true, json: async () => [] } as Response;
+    }
     if (url.endsWith("/api/v1/system/health")) {
       return { ok: true, json: async () => routes.systemHealth } as Response;
     }

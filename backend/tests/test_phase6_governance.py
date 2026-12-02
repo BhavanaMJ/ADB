@@ -46,6 +46,7 @@ from app.services.artifact_service import ArtifactService
 from app.services.project_service import ProjectService
 from app.storage import LocalStorage, StorageService, get_storage_service
 from app.storage.s3_storage import S3Storage
+from tests.auth_helpers import authenticate_client_as_admin
 
 
 def _build_env(tmp_path: Path) -> tuple[Any, sessionmaker[Session], StorageService, Settings]:
@@ -809,6 +810,7 @@ def test_phase6_api_routes_and_immutable_audit(tmp_path: Path) -> None:
         proj_id, _, wf_id, _ = _seed_exported_workflow(db, storage, project_name="ApiGov")
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, sf)
         # Create review case
         resp = client.post(
             "/api/v1/reviews",

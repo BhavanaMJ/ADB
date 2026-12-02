@@ -105,6 +105,11 @@ class ReviewDecision(UUIDPrimaryKeyMixin, Base):
     decision_category: Mapped[str] = mapped_column(String(32), nullable=False)
     decision: Mapped[str] = mapped_column(String(64), nullable=False)
     operator_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     rationale: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_references: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     export_version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -151,6 +156,11 @@ class RightsReview(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     attribution_requirements: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence_references: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     operator_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
@@ -198,11 +208,20 @@ class ReleaseRecord(UUIDPrimaryKeyMixin, Base):
     gate_results: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     approval_evidence: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     operator_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     rationale: Mapped[str] = mapped_column(Text, nullable=False)
     snapshot_path: Mapped[str] = mapped_column(String(512), nullable=False)
     snapshot_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     withdrawn_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     withdrawn_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    withdrawn_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     withdrawal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utc_now, nullable=False)
 
@@ -230,6 +249,11 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
     )
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     previous_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
     new_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False)

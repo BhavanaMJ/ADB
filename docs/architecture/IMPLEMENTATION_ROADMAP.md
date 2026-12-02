@@ -39,3 +39,8 @@
 - Deterministic 7-gate `ReleaseGateEngine` separating quality, provenance, commercial-use, redistribution, attribution, and human approval by intended use.
 - Immutable canonical release snapshots (`08_governance/releases/v{N}/`), non-destructive withdrawal, FastAPI `/api/v1/reviews` & `/api/v1/releases` endpoints, and React `GovernancePanel`.
 
+## Phase 7 — Identity, Authentication & Role-Based Access Control (Completed)
+- Local Argon2id authentication, revocable opaque server-side sessions (`users`, `user_sessions`, `project_memberships`, Alembic `fcf55dd95cc9`), HttpOnly cookies, and double-submit + Origin CSRF protection (`app/auth/`).
+- Project-scoped RBAC (`ADMIN`, `PROJECT_OWNER`, `CONTRIBUTOR`, `REVIEWER`, `VIEWER`) enforced across all project, workflow, acquisition, artifact, and governance API routes.
+- Secure CLI first-administrator bootstrap (`python -m app.auth.bootstrap`), authenticated governance actor binding (`actor_user_id`), and React login + admin/membership UI.
+

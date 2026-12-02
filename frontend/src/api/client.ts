@@ -35,21 +35,52 @@ import type {
   GateEvaluationResponse,
   ReleaseRecord,
   AuditEventEntry,
+  AuthSession,
+  AuthUser,
+  ProjectMembership,
+  ProjectRole,
+  SystemRole,
 } from "../types/api";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 
+let memoryCsrfToken: string | null = null;
+
+function readCsrfToken(): string | null {
+  if (typeof document !== "undefined" && document.cookie) {
+    for (const part of document.cookie.split(";")) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === "adb_csrf" && rest.length > 0) {
+        return decodeURIComponent(rest.join("="));
+      }
+    }
+  }
+  return memoryCsrfToken;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method);
+  const csrf = isMutation ? readCsrfToken() : null;
+
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
+      ...(csrf ? { "X-CSRF-Token": csrf } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
   });
 
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith("/api/v1/auth/login")) {
+      memoryCsrfToken = null;
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("adb:unauthorized"));
+      }
+    }
     let detail = `HTTP ${response.status}`;
     try {
       const body = (await response.json()) as { detail?: string };
@@ -60,6 +91,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       // ignore non-JSON error body
     }
     throw new Error(detail);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
   }
 
   return (await response.json()) as T;
@@ -435,5 +470,95 @@ export const apiClient = {
 
   getReviewAuditHistory(reviewId: string): Promise<AuditEventEntry[]> {
     return request<AuditEventEntry[]>(`/api/v1/reviews/${reviewId}/audit`);
+  },
+
+  async login(identifier: string, password: string): Promise<AuthSession> {
+    const sess = await request<AuthSession>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier, password }),
+    });
+    memoryCsrfToken = sess.csrf_token;
+    return sess;
+  },
+
+  async logout(): Promise<void> {
+    try {
+      await request<void>("/api/v1/auth/logout", { method: "POST" });
+    } finally {
+      memoryCsrfToken = null;
+    }
+  },
+
+  async getMe(): Promise<AuthSession> {
+    const sess = await request<AuthSession>("/api/v1/auth/me");
+    if (sess.csrf_token) {
+      memoryCsrfToken = sess.csrf_token;
+    }
+    return sess;
+  },
+
+  listUsers(): Promise<AuthUser[]> {
+    return request<AuthUser[]>("/api/v1/auth/users");
+  },
+
+  createUser(payload: {
+    username: string;
+    email: string;
+    display_name?: string;
+    password: string;
+    system_role: SystemRole;
+  }): Promise<AuthUser> {
+    return request<AuthUser>("/api/v1/auth/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetUserPassword(
+    userId: string,
+    payload: { new_password: string; must_reset_password?: boolean }
+  ): Promise<AuthUser> {
+    return request<AuthUser>(`/api/v1/auth/users/${userId}/reset-password`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateUserStatus(
+    userId: string,
+    payload: { is_active?: boolean; system_role?: SystemRole }
+  ): Promise<AuthUser> {
+    return request<AuthUser>(`/api/v1/auth/users/${userId}/status`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listProjectMemberships(projectId: string): Promise<ProjectMembership[]> {
+    return request<ProjectMembership[]>(
+      `/api/v1/projects/${projectId}/memberships`
+    );
+  },
+
+  assignProjectMembership(
+    projectId: string,
+    payload: { user_id: string; role: ProjectRole }
+  ): Promise<ProjectMembership> {
+    return request<ProjectMembership>(
+      `/api/v1/projects/${projectId}/memberships`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  removeProjectMembership(projectId: string, userId: string): Promise<void> {
+    return request<void>(
+      `/api/v1/projects/${projectId}/memberships/${userId}`,
+      {
+        method: "DELETE",
+      }
+    );
   },
 };

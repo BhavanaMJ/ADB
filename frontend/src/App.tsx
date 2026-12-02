@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiClient } from "./api/client";
 import { AcquisitionPanel } from "./components/AcquisitionPanel";
+import { AdminAccessPanel } from "./components/AdminAccessPanel";
 import { AgentRegistryPanel } from "./components/AgentRegistryPanel";
 import { ArtifactExplorerPanel } from "./components/ArtifactExplorerPanel";
+import { AuthLoginScreen } from "./components/AuthLoginScreen";
 import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
 import { CreateProjectForm } from "./components/CreateProjectForm";
 import { ExportDashboardPanel } from "./components/ExportDashboardPanel";
@@ -18,6 +20,8 @@ import { WorkflowPanel } from "./components/WorkflowPanel";
 import type {
   AcquiredSourceItem,
   AgentDescriptor,
+  AuthSession,
+  AuthUser,
   ChatGPTReviewResult,
   DatasetArtifact,
   DatasetSpecCreateInput,
@@ -38,6 +42,11 @@ import type {
 } from "./types/api";
 
 export function App() {
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [sessionExpiredMsg, setSessionExpiredMsg] = useState<string | null>(
+    null
+  );
   const [systemHealth, setSystemHealth] = useState<SystemHealth | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
 
@@ -166,8 +175,56 @@ export function App() {
   }, [loadProjectContext]);
 
   useEffect(() => {
-    void loadInitialData();
-  }, [loadInitialData]);
+    const onUnauthorized = () => {
+      setAuthUser(null);
+      setSessionExpiredMsg(
+        "Your session expired or was revoked. Please sign in again."
+      );
+    };
+    window.addEventListener("adb:unauthorized", onUnauthorized);
+    return () => {
+      window.removeEventListener("adb:unauthorized", onUnauthorized);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .getMe()
+      .then((sess) => {
+        if (!active) return;
+        setAuthUser(sess.user);
+        setSessionExpiredMsg(null);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authUser) {
+      void loadInitialData();
+    }
+  }, [authUser, loadInitialData]);
+
+  async function handleLogout() {
+    await apiClient.logout();
+    setAuthUser(null);
+    setProjects([]);
+    setSelectedProject(null);
+  }
+
+  function handleAuthenticated(session: AuthSession) {
+    setAuthUser(session.user);
+    setSessionExpiredMsg(null);
+  }
 
   async function handleCreateProject(input: ProjectCreateInput) {
     const created = await apiClient.createProject(input);
@@ -311,6 +368,23 @@ export function App() {
     await handleRefreshWorkflow(workflowRunId);
   }
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center text-sm">
+        Checking session...
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthLoginScreen
+        expiredMessage={sessionExpiredMsg}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/60">
@@ -324,6 +398,16 @@ export function App() {
             </h1>
           </div>
           <div className="flex items-center gap-3 text-xs">
+            <span className="rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-200">
+              {authUser.username} ({authUser.system_role})
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+            >
+              Sign Out
+            </button>
             {systemHealth ? (
               <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-emerald-300">
                 <span className="h-2 w-2 rounded-full bg-emerald-400" />
@@ -370,6 +454,10 @@ export function App() {
           </aside>
 
           <section className="lg:col-span-8 space-y-6">
+            <AdminAccessPanel
+              currentUser={authUser}
+              selectedProjectId={selectedProject?.id ?? null}
+            />
             {selectedProject ? (
               <>
                 <ProjectDetails

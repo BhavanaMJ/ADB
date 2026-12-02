@@ -44,6 +44,7 @@ from app.services.workflow_service import WorkflowService
 from app.storage import LocalStorage, StorageService, get_storage_service
 from app.storage.exceptions import InvalidSlugError, PathTraversalError
 from app.validators import DuplicateDetector, ValidationPipeline
+from tests.auth_helpers import authenticate_client_as_admin
 from worker import WorkflowWorker, get_workflow_worker
 
 
@@ -671,6 +672,7 @@ async def test_two_workflow_isolation_download_integrity_and_e2e_apis(tmp_path: 
     )
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, session_factory)
         proj = client.post("/api/v1/projects", json={"name": "IsoProj", "category": "qa"}).json()
         spec_a = client.post(
             f"/api/v1/projects/{proj['id']}/specifications",

@@ -24,6 +24,7 @@ from app.main import create_app
 from app.services.project_service import ProjectService
 from app.storage.local_storage import LocalStorage
 from app.storage.storage_service import StorageService
+from tests.auth_helpers import authenticate_client_as_admin
 from worker import WorkflowWorker
 
 
@@ -84,6 +85,7 @@ def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_model_router] = override_get_router
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, session_factory)
         yield client
 
 

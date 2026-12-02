@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.logging import request_id_var
+from app.database.models.auth import User
 from app.database.models.project import Project
 from app.database.models.review import (
     AuditEvent,
@@ -64,8 +65,11 @@ class ReviewGovernanceService:
         self._collector = EvidenceCollector(db, storage)
         self._gates = ReleaseGateEngine()
 
-    def create_review_case(self, req: ReviewCaseCreateRequest) -> ReviewCaseResponse:
+    def create_review_case(
+        self, req: ReviewCaseCreateRequest, *, actor_user: User | None = None
+    ) -> ReviewCaseResponse:
         """Create or idempotently return a review case bound to an immutable export version."""
+        actor_id, actor_user_id = self._resolve_actor(actor_user, req.operator_id)
         project_id = self._parse_uuid(req.project_id, "project_id")
         workflow_id = self._parse_uuid(req.workflow_run_id, "workflow_run_id")
 
@@ -98,7 +102,8 @@ class ReviewGovernanceService:
                 AuditEvent(
                     review_case_id=existing.id,
                     event_type="review_case_superseded",
-                    actor_id=req.operator_id.strip(),
+                    actor_id=actor_id,
+                    actor_user_id=actor_user_id,
                     previous_status=prev_status,
                     new_status="superseded",
                     reason="New review cycle explicitly requested.",
@@ -154,7 +159,8 @@ class ReviewGovernanceService:
             AuditEvent(
                 review_case_id=case.id,
                 event_type="review_case_created",
-                actor_id=req.operator_id.strip(),
+                actor_id=actor_id,
+                actor_user_id=actor_user_id,
                 previous_status=None,
                 new_status=case.review_status,
                 reason=(
@@ -175,12 +181,16 @@ class ReviewGovernanceService:
         project_id: uuid.UUID | None = None,
         workflow_run_id: uuid.UUID | None = None,
         review_status: str | None = None,
+        allowed_project_ids: list[uuid.UUID] | None = None,
     ) -> list[ReviewCaseResponse]:
         cases = self._repo.list_review_cases(
             project_id=project_id,
             workflow_run_id=workflow_run_id,
             review_status=review_status,
         )
+        if allowed_project_ids is not None:
+            allowed_set = set(allowed_project_ids)
+            cases = [c for c in cases if c.project_id in allowed_set]
         return [self._to_case_response(c) for c in cases]
 
     def get_review_case(self, review_id: uuid.UUID) -> ReviewCaseResponse:
@@ -213,8 +223,13 @@ class ReviewGovernanceService:
         )
 
     def record_quality_decision(
-        self, review_id: uuid.UUID, req: QualityDecisionRequest
+        self,
+        review_id: uuid.UUID,
+        req: QualityDecisionRequest,
+        *,
+        actor_user: User | None = None,
     ) -> ReviewCaseResponse:
+        actor_id, actor_user_id = self._resolve_actor(actor_user, req.operator_id)
         case = self._require_mutable_case(review_id)
         rationale = req.rationale.strip()
         if req.decision in {"changes_requested", "rejected"} and not rationale:
@@ -252,7 +267,8 @@ class ReviewGovernanceService:
                 review_case_id=case.id,
                 decision_category="quality",
                 decision=req.decision,
-                operator_id=req.operator_id.strip(),
+                operator_id=actor_id,
+                actor_user_id=actor_user_id,
                 rationale=rationale or f"Quality decision: {req.decision}",
                 evidence_references=req.evidence_references or ["validation_report"],
                 export_version=case.export_version,
@@ -274,7 +290,8 @@ class ReviewGovernanceService:
             AuditEvent(
                 review_case_id=case.id,
                 event_type="quality_decision_recorded",
-                actor_id=req.operator_id.strip(),
+                actor_id=actor_id,
+                actor_user_id=actor_user_id,
                 previous_status=prev_status,
                 new_status=case.review_status,
                 reason=rationale or f"Quality marked {req.decision}",
@@ -287,8 +304,13 @@ class ReviewGovernanceService:
         return self._to_case_response(case, evidence=evidence)
 
     def record_rights_decisions(
-        self, review_id: uuid.UUID, req: RightsDecisionsRequest
+        self,
+        review_id: uuid.UUID,
+        req: RightsDecisionsRequest,
+        *,
+        actor_user: User | None = None,
     ) -> ReviewCaseResponse:
+        actor_id, actor_user_id = self._resolve_actor(actor_user, req.operator_id)
         case = self._require_mutable_case(review_id)
         evidence = self._collector.collect(
             project_id=case.project_id,
@@ -311,7 +333,8 @@ class ReviewGovernanceService:
             rr.redistribution_decision = item_dec.redistribution_decision
             if item_dec.attribution_requirements is not None:
                 rr.attribution_requirements = item_dec.attribution_requirements.strip()
-            rr.operator_id = req.operator_id.strip()
+            rr.operator_id = actor_id
+            rr.actor_user_id = actor_user_id
             rr.rationale = item_dec.rationale.strip()
             rr.reviewed_at = now
             if item_dec.evidence_references:
@@ -322,7 +345,8 @@ class ReviewGovernanceService:
                     review_case_id=case.id,
                     decision_category="commercial_use",
                     decision=item_dec.commercial_use_decision,
-                    operator_id=req.operator_id.strip(),
+                    operator_id=actor_id,
+                    actor_user_id=actor_user_id,
                     rationale=f"[{rr.provider_item_id}] {item_dec.rationale.strip()}",
                     evidence_references=rr.evidence_references,
                     export_version=case.export_version,
@@ -334,7 +358,8 @@ class ReviewGovernanceService:
                     review_case_id=case.id,
                     decision_category="redistribution",
                     decision=item_dec.redistribution_decision,
-                    operator_id=req.operator_id.strip(),
+                    operator_id=actor_id,
+                    actor_user_id=actor_user_id,
                     rationale=f"[{rr.provider_item_id}] {item_dec.rationale.strip()}",
                     evidence_references=rr.evidence_references,
                     export_version=case.export_version,
@@ -366,7 +391,8 @@ class ReviewGovernanceService:
             AuditEvent(
                 review_case_id=case.id,
                 event_type="rights_decisions_recorded",
-                actor_id=req.operator_id.strip(),
+                actor_id=actor_id,
+                actor_user_id=actor_user_id,
                 previous_status=prev_status,
                 new_status=case.review_status,
                 reason=f"Recorded rights decisions for {len(req.decisions)} source item(s).",
@@ -379,8 +405,13 @@ class ReviewGovernanceService:
         return self._to_case_response(case, evidence=evidence)
 
     def record_chatgpt_finding_disposition(
-        self, review_id: uuid.UUID, req: ChatGPTFindingDispositionRequest
+        self,
+        review_id: uuid.UUID,
+        req: ChatGPTFindingDispositionRequest,
+        *,
+        actor_user: User | None = None,
     ) -> ReviewCaseResponse:
+        actor_id, actor_user_id = self._resolve_actor(actor_user, req.operator_id)
         case = self._require_mutable_case(review_id)
         evidence = self._collector.collect(
             project_id=case.project_id,
@@ -403,7 +434,8 @@ class ReviewGovernanceService:
                 review_case_id=case.id,
                 decision_category="chatgpt_finding",
                 decision=req.disposition,
-                operator_id=req.operator_id.strip(),
+                operator_id=actor_id,
+                actor_user_id=actor_user_id,
                 rationale=req.rationale.strip(),
                 evidence_references=[f"finding:{req.finding_index}"],
                 export_version=case.export_version,
@@ -414,7 +446,8 @@ class ReviewGovernanceService:
             AuditEvent(
                 review_case_id=case.id,
                 event_type="chatgpt_finding_disposition",
-                actor_id=req.operator_id.strip(),
+                actor_id=actor_id,
+                actor_user_id=actor_user_id,
                 previous_status=case.review_status,
                 new_status=case.review_status,
                 reason=f"Finding #{req.finding_index} marked {req.disposition}: {req.rationale}",
@@ -427,8 +460,13 @@ class ReviewGovernanceService:
         return self._to_case_response(case, evidence=evidence)
 
     def approve_release(
-        self, review_id: uuid.UUID, req: ReleaseApprovalRequest
+        self,
+        review_id: uuid.UUID,
+        req: ReleaseApprovalRequest,
+        *,
+        actor_user: User | None = None,
     ) -> ReleaseRecordResponse:
+        actor_id, actor_user_id = self._resolve_actor(actor_user, req.operator_id)
         case = self._require_case(review_id)
         if case.review_status == "superseded":
             raise ReleaseConflictError("Cannot approve release for a superseded review case.")
@@ -452,7 +490,7 @@ class ReviewGovernanceService:
         if existing_rel is not None:
             if (
                 existing_rel.release_decision == "approved"
-                and existing_rel.operator_id == req.operator_id.strip()
+                and existing_rel.operator_id == actor_id
                 and existing_rel.rationale == req.rationale.strip()
                 and existing_rel.review_case_id == case.id
             ):
@@ -503,7 +541,8 @@ class ReviewGovernanceService:
             "dataset_checksum": evidence.dataset_checksum,
             "review_package_checksum": evidence.review_package_checksum,
             "intended_use": case.intended_use,
-            "operator_id": req.operator_id.strip(),
+            "operator_id": actor_id,
+            "actor_user_id": str(actor_user_id) if actor_user_id else None,
             "rationale": req.rationale.strip(),
             "approved_at": now_iso,
             "dataset_card_present": evidence.dataset_card_present,
@@ -559,7 +598,8 @@ class ReviewGovernanceService:
                 "dataset_checksum": evidence.dataset_checksum,
                 "review_package_checksum": evidence.review_package_checksum,
             },
-            operator_id=req.operator_id.strip(),
+            operator_id=actor_id,
+            actor_user_id=actor_user_id,
             rationale=req.rationale.strip(),
             snapshot_path=snapshot_rel,
             snapshot_sha256=snapshot_sha,
@@ -572,7 +612,8 @@ class ReviewGovernanceService:
                     review_case_id=case.id,
                     decision_category="release_approval",
                     decision="approved",
-                    operator_id=req.operator_id.strip(),
+                    operator_id=actor_id,
+                    actor_user_id=actor_user_id,
                     rationale=req.rationale.strip(),
                     evidence_references=[snapshot_rel],
                     export_version=case.export_version,
@@ -588,7 +629,8 @@ class ReviewGovernanceService:
                     review_case_id=case.id,
                     release_record_id=release.id,
                     event_type="release_approved",
-                    actor_id=req.operator_id.strip(),
+                    actor_id=actor_id,
+                    actor_user_id=actor_user_id,
                     previous_status=prev_status,
                     new_status="approved",
                     reason=req.rationale.strip(),
@@ -617,10 +659,14 @@ class ReviewGovernanceService:
         *,
         project_id: uuid.UUID | None = None,
         workflow_run_id: uuid.UUID | None = None,
+        allowed_project_ids: list[uuid.UUID] | None = None,
     ) -> list[ReleaseRecordResponse]:
         records = self._repo.list_release_records(
             project_id=project_id, workflow_run_id=workflow_run_id
         )
+        if allowed_project_ids is not None:
+            allowed_set = set(allowed_project_ids)
+            records = [r for r in records if r.project_id in allowed_set]
         return [self._to_release_response(r) for r in records]
 
     def get_release(self, release_id: uuid.UUID) -> ReleaseRecordResponse:
@@ -631,8 +677,13 @@ class ReviewGovernanceService:
         return self._to_release_response(rec, project_slug=project.slug if project else None)
 
     def withdraw_release(
-        self, release_id: uuid.UUID, req: ReleaseWithdrawRequest
+        self,
+        release_id: uuid.UUID,
+        req: ReleaseWithdrawRequest,
+        *,
+        actor_user: User | None = None,
     ) -> ReleaseRecordResponse:
+        actor_id, actor_user_id = self._resolve_actor(actor_user, req.operator_id)
         rec = self._repo.get_release_record(release_id)
         if rec is None:
             raise ReviewNotFoundError(f"ReleaseRecord {release_id} not found.")
@@ -642,7 +693,8 @@ class ReviewGovernanceService:
         prev_decision = rec.release_decision
         rec.release_decision = "withdrawn"
         rec.withdrawn_at = datetime.now(timezone.utc)
-        rec.withdrawn_by = req.operator_id.strip()
+        rec.withdrawn_by = actor_id
+        rec.withdrawn_by_user_id = actor_user_id
         rec.withdrawal_reason = req.reason.strip()
 
         case = self._repo.get_review_case(rec.review_case_id)
@@ -654,7 +706,8 @@ class ReviewGovernanceService:
                 review_case_id=rec.review_case_id,
                 release_record_id=rec.id,
                 event_type="release_withdrawn",
-                actor_id=req.operator_id.strip(),
+                actor_id=actor_id,
+                actor_user_id=actor_user_id,
                 previous_status=prev_decision,
                 new_status="withdrawn",
                 reason=req.reason.strip(),
@@ -722,6 +775,19 @@ class ReviewGovernanceService:
             )
         except Exception:  # noqa: BLE001
             return None
+
+    @staticmethod
+    def _resolve_actor(
+        actor_user: User | None, raw_operator_id: str
+    ) -> tuple[str, uuid.UUID | None]:
+        if actor_user is not None:
+            return actor_user.username, actor_user.id
+        clean = raw_operator_id.strip()
+        if not clean:
+            raise ReviewValidationError(
+                "operator_id is required when no authenticated user is set."
+            )
+        return clean, None
 
     @staticmethod
     def _parse_uuid(raw: str, field_name: str) -> uuid.UUID:

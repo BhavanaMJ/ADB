@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.orm import sessionmaker
 
 from app.core.config import Settings
 from app.core.logging import JsonFormatter, request_id_var, sanitize_request_id
@@ -39,6 +40,7 @@ from app.storage import (
     StorageService,
     WorkspaceDeletionNotConfirmedError,
 )
+from tests.auth_helpers import authenticate_client_as_admin
 from worker import WorkflowWorker
 
 # ---------------------------------------------------------------------------
@@ -236,6 +238,7 @@ def test_unsupported_checkpoint_and_production_config_rejected(tmp_path: Path) -
             checkpoint_provider="sqlite",
             rate_limit_backend="redis",
             redis_url="redis://redis:6379/0",
+            auth_cookie_secure=True,
         ).validate_runtime_configuration()
 
     with pytest.raises(ValueError, match="Wildcard CORS"):
@@ -478,6 +481,7 @@ def test_rate_limiting_memory_redis_and_exclusions(tmp_path: Path) -> None:
     app, engine = _build_test_app(tmp_path, settings, rate_limiter=mem)
     try:
         with TestClient(app) as client:
+            authenticate_client_as_admin(client, sessionmaker(bind=engine))
             for _ in range(5):
                 assert client.get("/health").status_code == 200
                 assert client.get("/metrics").status_code == 200

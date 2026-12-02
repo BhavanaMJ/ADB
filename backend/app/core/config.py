@@ -112,6 +112,19 @@ class Settings(BaseSettings):
         default="ADB-DatasetBuilder/0.1 (local-first; contact=ops@example.invalid)"
     )
 
+    # Phase 7: Authentication, Sessions, CSRF & Bootstrap
+    auth_session_ttl_seconds: int = Field(default=86400, ge=300, le=2592000)
+    auth_cookie_name: str = Field(default="adb_session")
+    auth_csrf_cookie_name: str = Field(default="adb_csrf")
+    auth_cookie_secure: bool = Field(default=False)
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = Field(default="lax")
+    auth_login_rate_limit_requests: int = Field(default=10, ge=1)
+    auth_login_rate_limit_window_seconds: int = Field(default=60, ge=1)
+    auth_bootstrap_enabled: bool = Field(default=False)
+    auth_bootstrap_admin_username: str = Field(default="")
+    auth_bootstrap_admin_email: str = Field(default="")
+    auth_bootstrap_admin_password: str = Field(default="")
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return parsed list of allowed CORS origins."""
@@ -161,6 +174,23 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Wildcard CORS origins ('*') are forbidden in production when "
                 "credentials are enabled."
+            )
+        if self.auth_cookie_samesite == "none" and not self.auth_cookie_secure:
+            raise ValueError(
+                "auth_cookie_samesite='none' requires auth_cookie_secure=True."
+            )
+        if self.app_env == "production" and not self.auth_cookie_secure:
+            raise ValueError(
+                "auth_cookie_secure must be True when app_env='production'."
+            )
+        if self.auth_bootstrap_enabled and (
+            not self.auth_bootstrap_admin_username.strip()
+            or not self.auth_bootstrap_admin_email.strip()
+            or not self.auth_bootstrap_admin_password
+        ):
+            raise ValueError(
+                "auth_bootstrap_enabled=True requires auth_bootstrap_admin_username, "
+                "auth_bootstrap_admin_email, and auth_bootstrap_admin_password."
             )
 
         if self.database_provider == "postgresql":

@@ -48,6 +48,7 @@ from app.main import create_app
 from app.registries import PromptRegistry, SchemaRegistry
 from app.services.project_service import ProjectService
 from app.storage import LocalStorage, StorageService
+from tests.auth_helpers import authenticate_client_as_admin
 from worker import WorkflowWorker
 
 
@@ -500,6 +501,7 @@ def test_end_to_end_acquisition_provenance_api_researcher_and_export(tmp_path: P
     app.dependency_overrides[acq_api.get_acquisition_service] = _get_test_acq_service
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, sf)
         # 1. List providers
         p_resp = client.get("/api/v1/acquisition/providers")
         assert p_resp.status_code == 200
@@ -741,6 +743,7 @@ def test_provenance_trust_rejects_fabricated_items_and_mismatches(tmp_path: Path
         )
 
     with TestClient(app) as client:
+        authenticate_client_as_admin(client, sf)
         s_resp = client.post(
             f"/api/v1/projects/{proj_a.id}/acquisition/search",
             json={"provider": "openverse", "query": "test"},

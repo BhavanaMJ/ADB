@@ -737,3 +737,38 @@ export interface AuditEventEntry {
   request_id: string | null;
   created_at: string;
 }
+
+export type SystemRole = "ADMIN" | "USER";
+export type ProjectRole =
+  | "PROJECT_OWNER"
+  | "CONTRIBUTOR"
+  | "REVIEWER"
+  | "VIEWER";
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  system_role: SystemRole;
+  is_active: boolean;
+  must_reset_password: boolean;
+  created_at: string;
+}
+
+export interface AuthSession {
+  user: AuthUser;
+  csrf_token: string | null;
+  expires_at: string;
+}
+
+export interface ProjectMembership {
+  id: string;
+  project_id: string;
+  user_id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  role: ProjectRole;
+  created_at: string;
+}

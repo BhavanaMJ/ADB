@@ -120,6 +120,7 @@ class ProjectService:
         page: int = 1,
         page_size: int = 20,
         status: ProjectStatus | None = None,
+        allowed_project_ids: list[uuid.UUID] | None = None,
     ) -> PaginatedProjectsResponse:
         """Return paginated projects."""
         offset = (page - 1) * page_size
@@ -127,6 +128,7 @@ class ProjectService:
             offset=offset,
             limit=page_size,
             status=status,
+            allowed_project_ids=allowed_project_ids,
         )
         return PaginatedProjectsResponse(
             items=[_to_project_response(p) for p in items],
