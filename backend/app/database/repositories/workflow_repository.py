@@ -1,10 +1,10 @@
 """Repository for WorkflowRun, AgentRun, and WorkflowEvent persistence."""
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.database.models.agent_run import AgentRun
@@ -69,6 +69,55 @@ class WorkflowRepository:
             .order_by(WorkflowRun.created_at.desc())
         )
         return list(self._db.scalars(stmt).all())
+
+    def list_pending(self, *, limit: int = 20) -> list[WorkflowRun]:
+        """Return persisted pending workflows ready to be claimed, oldest first."""
+        stmt = (
+            select(WorkflowRun)
+            .where(
+                WorkflowRun.status == WorkflowStatus.PENDING,
+                WorkflowRun.cancellation_requested.is_(False),
+            )
+            .order_by(WorkflowRun.created_at.asc())
+            .limit(limit)
+        )
+        return list(self._db.scalars(stmt).all())
+
+    def list_interrupted_running(self) -> list[WorkflowRun]:
+        """Return workflows still marked RUNNING (e.g., after an unexpected restart)."""
+        stmt = (
+            select(WorkflowRun)
+            .where(WorkflowRun.status == WorkflowStatus.RUNNING)
+            .order_by(WorkflowRun.created_at.asc())
+        )
+        return list(self._db.scalars(stmt).all())
+
+    def claim_pending_workflow(self, workflow_run_id: uuid.UUID) -> WorkflowRun | None:
+        """Atomically claim a PENDING workflow for execution; returns None if already claimed."""
+        now = datetime.now(timezone.utc)
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.PENDING,
+                WorkflowRun.cancellation_requested.is_(False),
+            )
+            .values(
+                status=WorkflowStatus.RUNNING,
+                started_at=now,
+                clarification_request=None,
+                updated_at=now,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return None
+        self._db.flush()
+        run = self.get_by_id(workflow_run_id)
+        if run is not None:
+            self._db.refresh(run)
+        return run
 
     def update_workflow_run(
         self,

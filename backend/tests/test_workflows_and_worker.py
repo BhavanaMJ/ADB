@@ -280,12 +280,24 @@ async def test_worker_execution_persistence_dedup_and_shutdown(tmp_path: Path) -
         session_factory=session_factory,
         settings=settings,
         model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=tmp_path / "ckpt.sqlite",
     )
 
     assert worker.enqueue(run_id) is True
-    assert worker.enqueue(run_id) is False  # Duplicate prevented
 
-    await worker.execute_workflow_run(run_id)
+    # Two workers cannot claim the same pending workflow concurrently
+    worker_b = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=tmp_path / "ckpt.sqlite",
+    )
+    claimed_a = worker.claim_next_pending()
+    claimed_b = worker_b.claim_next_pending()
+    assert claimed_a == run_id
+    assert claimed_b is None
+
+    await worker.execute_workflow_run(run_id, already_claimed=True)
 
     with session_factory() as db:
         repo = WorkflowRepository(db)
@@ -302,3 +314,131 @@ async def test_worker_execution_persistence_dedup_and_shutdown(tmp_path: Path) -
     assert worker.is_running is True
     await worker.stop()
     assert worker.is_running is False
+
+
+async def test_worker_restart_and_checkpoint_recovery(tmp_path: Path) -> None:
+    """New worker discovers pending jobs, recovers checkpointed runs, and fails uncheckpointed."""
+    import asyncio
+
+    db_url = f"sqlite:///{tmp_path / 'recovery.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = tmp_path / "recovery_ckpt.sqlite"
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    base_settings = Settings()
+    settings = Settings(
+        adb_workspace_root=base_settings.adb_workspace_root,
+        projects_dir=str(projects_dir),
+        database_url=db_url,
+        default_local_model="llama3.1:8b",
+    )
+
+    with session_factory() as db:
+        proj_svc = ProjectService(db=db, storage=StorageService(LocalStorage(projects_dir)))
+        proj = proj_svc.create_project(ProjectCreateRequest(name="Recovery Proj", category="qa"))
+        spec1 = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="RecQA1",
+                dataset_type="qa-pairs",
+                description="Pending across restart",
+                target_size=1,
+            ),
+        )
+        spec2 = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="RecQA2",
+                dataset_type="qa-pairs",
+                description="Interrupted without checkpoint",
+                target_size=1,
+            ),
+        )
+        wf_repo = WorkflowRepository(db)
+        pending_run = wf_repo.create_workflow_run(project_id=proj.id, specification_id=spec1.id)
+        orphan_running = wf_repo.create_workflow_run(project_id=proj.id, specification_id=spec2.id)
+        wf_repo.update_workflow_run(orphan_running, status=WorkflowStatus.RUNNING)
+        db.commit()
+        pending_id = pending_run.id
+        orphan_id = orphan_running.id
+
+    # Worker 1 starts & stops without discarding pending_id; orphan_id is marked FAILED
+    worker1 = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        poll_interval_seconds=0.05,
+    )
+    await worker1.recover_on_startup()
+    await worker1.stop()
+
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        orphan_after = repo.get_by_id(orphan_id)
+        assert orphan_after is not None
+        assert orphan_after.status == WorkflowStatus.FAILED
+        pending_after = repo.get_by_id(pending_id)
+        assert pending_after is not None
+        assert pending_after.status == WorkflowStatus.PENDING
+
+    # Worker 2 starts and automatically discovers & executes pending_id
+    worker2 = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        poll_interval_seconds=0.05,
+    )
+    await worker2.start()
+    try:
+        for _ in range(40):
+            with session_factory() as db:
+                current = WorkflowRepository(db).get_by_id(pending_id)
+                if current is not None and current.status in (
+                    WorkflowStatus.COMPLETED,
+                    WorkflowStatus.COMPLETED_WITH_WARNINGS,
+                ):
+                    break
+            await asyncio.sleep(0.05)
+    finally:
+        await worker2.stop()
+
+    with session_factory() as db:
+        finished = WorkflowRepository(db).get_by_id(pending_id)
+        assert finished is not None
+        assert finished.status in (
+            WorkflowStatus.COMPLETED,
+            WorkflowStatus.COMPLETED_WITH_WARNINGS,
+        )
+
+    # Simulate an interrupted RUNNING workflow that HAS a persistent checkpoint
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as cp:
+        ckpt_tuple = await cp.aget_tuple({"configurable": {"thread_id": str(pending_id)}})
+        assert ckpt_tuple is not None
+
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        r = repo.get_by_id(pending_id)
+        assert r is not None
+        repo.update_workflow_run(r, status=WorkflowStatus.RUNNING, completed_at=None)
+        db.commit()
+
+    worker3 = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+    )
+    await worker3.recover_on_startup()
+    with session_factory() as db:
+        recovered = WorkflowRepository(db).get_by_id(pending_id)
+        assert recovered is not None
+        assert recovered.status == WorkflowStatus.PENDING

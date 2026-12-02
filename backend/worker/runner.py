@@ -1,13 +1,14 @@
-"""Background worker executing LangGraph dataset workflows asynchronously."""
+"""Durable background worker executing LangGraph dataset workflows with SQLite recovery."""
 
 import asyncio
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents import AgentExecutionContext, AgentResult
@@ -25,7 +26,7 @@ logger = get_logger(__name__)
 
 
 class WorkflowWorker:
-    """In-process async background worker for executing persisted workflow runs."""
+    """Durable async background worker backed by SQLite job claiming and checkpointing."""
 
     def __init__(
         self,
@@ -33,15 +34,23 @@ class WorkflowWorker:
         session_factory: sessionmaker[Session] | None = None,
         settings: Settings | None = None,
         model_router_factory: Callable[[], ModelRouter] | None = None,
+        checkpoint_db_path: Path | None = None,
+        poll_interval_seconds: float = 0.2,
+        enable_polling: bool = True,
     ) -> None:
         self._settings = settings or get_settings()
         self._session_factory = session_factory or get_session_factory()
         self._model_router_factory = model_router_factory or get_model_router
-        self._queue: asyncio.Queue[uuid.UUID] | None = None
-        self._active_ids: set[uuid.UUID] = set()
+        self._checkpoint_db_path = (
+            checkpoint_db_path
+            if checkpoint_db_path is not None
+            else self._settings.resolved_projects_dir / "adb_checkpoints.sqlite"
+        )
+        self._poll_interval = poll_interval_seconds
+        self._enable_polling = enable_polling
+        self._wake_event: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
         self._running = False
-        self._checkpointer = MemorySaver()
 
     @property
     def is_running(self) -> bool:
@@ -49,53 +58,137 @@ class WorkflowWorker:
         return self._running
 
     @property
-    def active_job_ids(self) -> set[uuid.UUID]:
-        """Return currently queued or executing workflow run IDs."""
-        return set(self._active_ids)
+    def checkpoint_db_path(self) -> Path:
+        """Return path to the persistent LangGraph SQLite checkpoint database."""
+        return self._checkpoint_db_path
 
     async def start(self) -> None:
-        """Start the background worker consumer task."""
+        """Recover interrupted/pending workflows and start the DB polling loop."""
         if self._running:
             return
-        self._queue = asyncio.Queue()
+        self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+        await self.recover_on_startup()
+        self._wake_event = asyncio.Event()
         self._running = True
-        self._task = asyncio.create_task(self._consume_loop(), name="adb-workflow-worker")
-        logger.info("WorkflowWorker started")
+        if self._enable_polling:
+            self._task = asyncio.create_task(self._consume_loop(), name="adb-workflow-worker")
+        logger.info("WorkflowWorker started (checkpoint_db=%s)", self._checkpoint_db_path)
 
     async def stop(self) -> None:
-        """Gracefully stop the background worker consumer task."""
+        """Gracefully stop polling without discarding persisted pending workflows."""
         self._running = False
+        if self._wake_event is not None:
+            self._wake_event.set()
         if self._task is not None:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        self._queue = None
+        self._wake_event = None
         logger.info("WorkflowWorker stopped")
 
     def enqueue(self, workflow_run_id: uuid.UUID) -> bool:
-        """Enqueue a workflow run if not already queued or executing."""
-        if workflow_run_id in self._active_ids:
-            return False
-        self._active_ids.add(workflow_run_id)
-        if self._queue is not None:
-            self._queue.put_nowait(workflow_run_id)
+        """Wake the polling loop to claim a persisted pending workflow."""
+        with self._session_factory() as db:
+            repo = WorkflowRepository(db)
+            run = repo.get_by_id(workflow_run_id)
+            if run is None or run.status != WorkflowStatus.PENDING:
+                return False
+        if self._wake_event is not None:
+            self._wake_event.set()
         return True
 
+    async def recover_on_startup(self) -> None:
+        """Inspect interrupted RUNNING workflows and recover from checkpoints or fail safely."""
+        self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with AsyncSqliteSaver.from_conn_string(str(self._checkpoint_db_path)) as checkpointer:
+            with self._session_factory() as db:
+                repo = WorkflowRepository(db)
+                interrupted = repo.list_interrupted_running()
+                for run in interrupted:
+                    if run.cancellation_requested:
+                        repo.update_workflow_run(
+                            run,
+                            status=WorkflowStatus.CANCELLED,
+                            completed_at=datetime.now(timezone.utc),
+                        )
+                        repo.add_event(
+                            workflow_run_id=run.id,
+                            event_type="status_changed",
+                            stage=run.current_stage,
+                            message="Interrupted workflow cancelled on startup recovery",
+                        )
+                        continue
+
+                    config = {"configurable": {"thread_id": str(run.id)}}
+                    ckpt = await checkpointer.aget_tuple(config)  # type: ignore[arg-type]
+                    if ckpt is not None:
+                        repo.update_workflow_run(run, status=WorkflowStatus.PENDING)
+                        repo.add_event(
+                            workflow_run_id=run.id,
+                            event_type="recovery_queued",
+                            stage=run.current_stage,
+                            message=(
+                                "Interrupted running workflow recovered from checkpoint "
+                                "and re-queued as pending"
+                            ),
+                        )
+                    else:
+                        repo.update_workflow_run(
+                            run,
+                            status=WorkflowStatus.FAILED,
+                            errors=list(run.errors)
+                            + ["Workflow interrupted before a persistent checkpoint was saved"],
+                            completed_at=datetime.now(timezone.utc),
+                        )
+                        repo.add_event(
+                            workflow_run_id=run.id,
+                            event_type="error",
+                            stage=run.current_stage,
+                            message="Interrupted workflow marked failed: no recoverable checkpoint",
+                        )
+
+                pending_count = len(repo.list_pending(limit=100))
+                db.commit()
+                if interrupted or pending_count:
+                    logger.info(
+                        "Startup recovery complete: interrupted=%d pending=%d",
+                        len(interrupted),
+                        pending_count,
+                    )
+
+    def claim_next_pending(self) -> uuid.UUID | None:
+        """Atomically claim the next persisted PENDING workflow in SQLite."""
+        with self._session_factory() as db:
+            repo = WorkflowRepository(db)
+            candidates = repo.list_pending(limit=5)
+            for candidate in candidates:
+                claimed = repo.claim_pending_workflow(candidate.id)
+                if claimed is not None:
+                    repo.add_event(
+                        workflow_run_id=claimed.id,
+                        event_type="status_changed",
+                        message="Workflow claimed and execution started",
+                    )
+                    db.commit()
+                    return claimed.id
+        return None
+
     async def _consume_loop(self) -> None:
-        while self._running and self._queue is not None:
-            try:
-                workflow_run_id = await asyncio.wait_for(self._queue.get(), timeout=0.5)
-            except asyncio.TimeoutError:
+        while self._running:
+            claimed_id = self.claim_next_pending()
+            if claimed_id is not None:
+                try:
+                    await self.execute_workflow_run(claimed_id, already_claimed=True)
+                except Exception:
+                    logger.exception("Unhandled worker error for workflow_run_id=%s", claimed_id)
                 continue
-            try:
-                await self.execute_workflow_run(workflow_run_id)
-            except Exception:
-                logger.exception("Unhandled worker error for workflow_run_id=%s", workflow_run_id)
-            finally:
-                self._active_ids.discard(workflow_run_id)
-                if self._queue is not None:
-                    self._queue.task_done()
+
+            if self._wake_event is None:
+                break
+            self._wake_event.clear()
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wake_event.wait(), timeout=self._poll_interval)
 
     def _build_context(self) -> AgentExecutionContext:
         schema_registry = SchemaRegistry(self._settings.resolved_schemas_dir)
@@ -113,34 +206,51 @@ class WorkflowWorker:
             storage_service=storage_service,
         )
 
-    async def execute_workflow_run(self, workflow_run_id: uuid.UUID) -> None:
-        """Execute or resume a persisted WorkflowRun via LangGraph."""
+    async def execute_workflow_run(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        already_claimed: bool = False,
+    ) -> None:
+        """Execute or resume a persisted WorkflowRun using AsyncSqliteSaver checkpoints."""
         with self._session_factory() as db:
             repo = WorkflowRepository(db)
             run = repo.get_by_id(workflow_run_id)
             if run is None:
                 logger.warning("WorkflowRun %s not found", workflow_run_id)
                 return
-            if run.status in (
-                WorkflowStatus.COMPLETED,
-                WorkflowStatus.COMPLETED_WITH_WARNINGS,
-                WorkflowStatus.CANCELLED,
-                WorkflowStatus.FAILED,
-            ):
-                return
-            if run.cancellation_requested:
-                repo.update_workflow_run(
-                    run,
-                    status=WorkflowStatus.CANCELLED,
-                    completed_at=datetime.now(timezone.utc),
-                )
+
+            if not already_claimed:
+                if run.status in (
+                    WorkflowStatus.COMPLETED,
+                    WorkflowStatus.COMPLETED_WITH_WARNINGS,
+                    WorkflowStatus.CANCELLED,
+                    WorkflowStatus.FAILED,
+                ):
+                    return
+                if run.cancellation_requested:
+                    repo.update_workflow_run(
+                        run,
+                        status=WorkflowStatus.CANCELLED,
+                        completed_at=datetime.now(timezone.utc),
+                    )
+                    repo.add_event(
+                        workflow_run_id=run.id,
+                        event_type="status_changed",
+                        message="Workflow cancelled prior to execution",
+                    )
+                    db.commit()
+                    return
+                claimed = repo.claim_pending_workflow(workflow_run_id)
+                if claimed is None:
+                    return
                 repo.add_event(
-                    workflow_run_id=run.id,
+                    workflow_run_id=claimed.id,
                     event_type="status_changed",
-                    message="Workflow cancelled prior to execution",
+                    message="Workflow execution started",
                 )
                 db.commit()
-                return
+                run = claimed
 
             project = db.get(Project, run.project_id)
             spec = db.get(DatasetSpecification, run.specification_id)
@@ -153,19 +263,6 @@ class WorkflowWorker:
                 )
                 db.commit()
                 return
-
-            repo.update_workflow_run(
-                run,
-                status=WorkflowStatus.RUNNING,
-                started_at=run.started_at or datetime.now(timezone.utc),
-                clear_clarification=True,
-            )
-            repo.add_event(
-                workflow_run_id=run.id,
-                event_type="status_changed",
-                message="Workflow execution started",
-            )
-            db.commit()
 
             initial_state: WorkflowGraphState = {
                 "workflow_run_id": str(run.id),
@@ -202,6 +299,7 @@ class WorkflowWorker:
                     else None
                 ),
             }
+            human_decision = run.human_decision
 
         def _on_agent_result(
             result: AgentResult[Any],
@@ -213,7 +311,6 @@ class WorkflowWorker:
                 output_summary: dict[str, Any] = {}
                 if result.output is not None:
                     dumped = result.output.model_dump()
-                    # Avoid storing full candidate record lists inside SQLite rows.
                     dumped.pop("records", None)
                     dumped.pop("curated_records", None)
                     dumped.pop("findings", None)
@@ -257,19 +354,44 @@ class WorkflowWorker:
                 latest = cb_repo.get_by_id(workflow_run_id)
                 return bool(latest is not None and latest.cancellation_requested)
 
+        self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             context = self._build_context()
-            graph = build_dataset_workflow_graph(
-                context=context,
-                on_agent_result=_on_agent_result,
-                on_transition=_on_transition,
-                check_cancel=_check_cancel,
-                checkpointer=self._checkpointer,
-            )
-            final_state = await graph.ainvoke(
-                initial_state,
-                config={"configurable": {"thread_id": str(workflow_run_id)}},
-            )
+            async with AsyncSqliteSaver.from_conn_string(
+                str(self._checkpoint_db_path)
+            ) as checkpointer:
+                graph = build_dataset_workflow_graph(
+                    context=context,
+                    on_agent_result=_on_agent_result,
+                    on_transition=_on_transition,
+                    check_cancel=_check_cancel,
+                    checkpointer=checkpointer,
+                )
+                config: dict[str, Any] = {"configurable": {"thread_id": str(workflow_run_id)}}
+                snapshot = await graph.aget_state(config)  # type: ignore[arg-type]
+
+                if snapshot.values:
+                    # Preserve prior checkpointed state (research, records, plan, etc.)
+                    if snapshot.next:
+                        if human_decision is not None:
+                            await graph.aupdate_state(
+                                config,  # type: ignore[arg-type]
+                                {
+                                    "human_decision": human_decision,
+                                    "clarification_request": None,
+                                    "status": "running",
+                                },
+                            )
+                        final_state = await graph.ainvoke(None, config=config)  # type: ignore[arg-type]
+                    else:
+                        merged = dict(snapshot.values)
+                        merged["human_decision"] = human_decision
+                        merged["clarification_request"] = None
+                        merged["status"] = "running"
+                        merged["resume_from_stage"] = initial_state.get("resume_from_stage")
+                        final_state = await graph.ainvoke(merged, config=config)  # type: ignore[arg-type]
+                else:
+                    final_state = await graph.ainvoke(initial_state, config=config)  # type: ignore[arg-type]
         except Exception as exc:
             logger.exception("Workflow execution error id=%s", workflow_run_id)
             with self._session_factory() as err_db:

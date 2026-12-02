@@ -24,6 +24,7 @@ from app.main import create_app
 from app.services.project_service import ProjectService
 from app.storage.local_storage import LocalStorage
 from app.storage.storage_service import StorageService
+from worker import WorkflowWorker
 
 
 @pytest.fixture()
@@ -71,7 +72,12 @@ def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
         }
         return ModelRouter(settings=test_settings, providers=providers)
 
-    app = create_app()
+    worker = WorkflowWorker(
+        session_factory=session_factory,
+        settings=test_settings,
+        checkpoint_db_path=tmp_path / "api_ckpt.sqlite",
+    )
+    app = create_app(worker=worker)
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_settings] = lambda: test_settings
     app.dependency_overrides[get_project_service] = override_get_project_service

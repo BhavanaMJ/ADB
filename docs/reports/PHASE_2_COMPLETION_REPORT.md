@@ -103,5 +103,28 @@ Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upg
 ## 11. Known Limitations & Deferred Phase 3 Work
 
 - Full validation/deduplication engine, benchmarking execution/dashboards, dataset card generation, and JSONL/Parquet/Hugging Face export pipelines are deferred to Phase 3.
-- `WorkflowWorker` uses in-process `asyncio.Queue` and `MemorySaver` checkpointer; multi-process distributed worker queues and persistent LangGraph SQLite checkpointers can be added in Phase 3+.
 - `UsageTracker` remains in-memory; `PAID_API_ENABLED` remains `false` by default.
+
+---
+
+## 12. Independent Review Corrections (Post-4eefe68)
+
+### Corrections Implemented
+1. **Durable Workflow Execution & Recovery (`worker/runner.py`, `app/database/repositories/workflow_repository.py`, `app/workflows/graph.py`):**
+   - Replaced in-memory `asyncio.Queue`, `_active_ids`, and `MemorySaver` with SQLite-backed polling, atomic conditional `claim_pending_workflow()`, and LangGraph `AsyncSqliteSaver` (`projects/adb_checkpoints.sqlite`, `thread_id = str(workflow_run_id)`).
+   - Implemented `recover_on_startup()` to re-queue checkpointed interrupted `RUNNING` workflows as `PENDING` and mark uncheckpointed interrupted workflows as `FAILED`.
+   - Made synthesizer batch filenames deterministic (`batch-rev-{revision_count}.json`) for idempotent recovery.
+2. **Synthetic Provenance Enforcement (`app/agents/synthesizer/agent.py`):**
+   - Forced `record["origin"] = "synthetic"` unconditionally, enforced `batch_size` (rejecting excess records), and exposed `generated_count`, `accepted_count`, `rejected_count`, and `excess_rejected_count`.
+3. **Researcher Source Grounding (`app/agents/researcher/agent.py`, `prompts/researcher/v1.json`):**
+   - Rejected unconfigured sources (`rejected_unconfigured_sources`), forced `license_status="unverified"` and `retrieval_status="not_retrieved"`, and set `retrieval_performed=False` when retrieval is unconfigured.
+4. **Clarification/Resume Validation (`app/services/workflow_service.py`):**
+   - Validated non-empty `decision` payloads and canonical `resume_from_stage` values; preserved prior checkpointed state across pause/resume.
+
+### Updated Verification Results
+- `ruff check app worker tests`: `All checks passed!`
+- `mypy app worker` (strict): `Success: no issues found in 78 source files`
+- `pytest -v`: **37 passed** in 3.18s
+- `npm run lint` (`eslint .`): Passed (0 errors)
+- `npm test` (`vitest run`): **3 passed**
+- `npm run build` (`tsc -b && vite build`): `built in 455ms`

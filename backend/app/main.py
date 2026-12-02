@@ -12,24 +12,24 @@ from app.api.projects import router as projects_router
 from app.api.workflows import router as workflows_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
-from worker import get_workflow_worker
+from worker import WorkflowWorker, get_workflow_worker
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Initialize logging, start background worker, and shut down cleanly."""
     settings = get_settings()
     configure_logging(level=settings.log_level, log_format=settings.log_format)
     logger = get_logger(__name__)
     logger.info("Starting %s v%s (%s)", settings.app_name, settings.app_version, settings.app_env)
-    worker = get_workflow_worker()
+    worker: WorkflowWorker = getattr(application.state, "worker", None) or get_workflow_worker()
     await worker.start()
     yield
     await worker.stop()
     logger.info("Shutting down %s", settings.app_name)
 
 
-def create_app() -> FastAPI:
+def create_app(*, worker: WorkflowWorker | None = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = get_settings()
     application = FastAPI(
@@ -38,6 +38,8 @@ def create_app() -> FastAPI:
         description="Autonomous Dataset Builder (ADB) backend service",
         lifespan=lifespan,
     )
+    if worker is not None:
+        application.state.worker = worker
 
     application.add_middleware(
         CORSMiddleware,

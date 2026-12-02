@@ -37,7 +37,10 @@ class SynthesizerOutput(BaseModel):
     schema_id: str
     schema_version: str
     records: list[dict[str, Any]] = Field(default_factory=list)
+    generated_count: int = Field(default=0, ge=0)
+    accepted_count: int = Field(default=0, ge=0)
     rejected_count: int = Field(default=0, ge=0)
+    excess_rejected_count: int = Field(default=0, ge=0)
 
 
 class SynthesizerAgent(BaseAgent[SynthesizerOutput]):
@@ -132,22 +135,30 @@ class SynthesizerAgent(BaseAgent[SynthesizerOutput]):
                 usage_metadata=llm_res.usage.model_dump(),
             )
 
+        generated_count = len(raw_records)
         valid_records: list[dict[str, Any]] = []
-        rejected_count = 0
+        malformed_count = 0
+        excess_rejected_count = 0
+
         for idx, item in enumerate(raw_records, start=1):
             if not isinstance(item, dict):
-                rejected_count += 1
+                malformed_count += 1
+                continue
+            if len(valid_records) >= data.batch_size:
+                excess_rejected_count += 1
                 continue
             record = dict(item)
             record.setdefault("record_id", f"{data.batch_id}-{idx}")
-            record.setdefault("origin", "synthetic")
+            # Enforce synthetic provenance unconditionally; never trust LLM origin labels.
+            record["origin"] = "synthetic"
             valid_records.append(record)
 
+        rejected_count = malformed_count + excess_rejected_count
         if not valid_records:
             return AgentResult[SynthesizerOutput](
                 agent_name=self.agent_name,
                 status=AgentExecutionStatus.FAILED,
-                input_summary={"batch_id": data.batch_id},
+                input_summary={"batch_id": data.batch_id, "batch_size": data.batch_size},
                 errors=["All generated candidate records were malformed"],
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc),
@@ -159,8 +170,13 @@ class SynthesizerAgent(BaseAgent[SynthesizerOutput]):
             )
 
         warnings: list[str] = []
-        if rejected_count > 0:
-            warnings.append(f"{rejected_count} malformed candidate records rejected in batch")
+        if malformed_count > 0:
+            warnings.append(f"{malformed_count} malformed candidate records rejected in batch")
+        if excess_rejected_count > 0:
+            warnings.append(
+                f"{excess_rejected_count} excess candidate records rejected "
+                f"(batch_size={data.batch_size})"
+            )
 
         status = (
             AgentExecutionStatus.PASSED_WITH_WARNINGS
@@ -176,7 +192,10 @@ class SynthesizerAgent(BaseAgent[SynthesizerOutput]):
                 schema_id=data.schema_id,
                 schema_version=data.schema_version,
                 records=valid_records,
+                generated_count=generated_count,
+                accepted_count=len(valid_records),
                 rejected_count=rejected_count,
+                excess_rejected_count=excess_rejected_count,
             ),
             warnings=warnings,
             started_at=started_at,

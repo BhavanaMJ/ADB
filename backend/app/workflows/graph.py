@@ -216,6 +216,7 @@ def build_dataset_workflow_graph(
         if state.get("review_result"):
             feedback.append("Address reviewer findings from previous pass.")
 
+        rev = state.get("revision_count", 0)
         res = await _run_with_retry(
             synthesizer,
             SynthesizerInput(
@@ -225,6 +226,7 @@ def build_dataset_workflow_graph(
                 schema_id=state.get("schema_id") or state["dataset_type"],
                 schema_version=state.get("schema_version", "v1"),
                 batch_size=state.get("batch_size", 5),
+                batch_id=f"batch-rev-{rev}",
                 revision_feedback=feedback,
             ),
             3,

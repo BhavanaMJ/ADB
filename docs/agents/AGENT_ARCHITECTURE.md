@@ -20,3 +20,8 @@ Every agent:
 - Agents requiring LLM inference (`planner`, `researcher`, `synthesizer`, `reviewer`) use `context.model_router` (Phase 1 LLM Gateway) exclusively—no independent provider clients exist inside agents.
 - Versioned prompts are loaded from `prompts/{agent_name}/{version}.json` via `PromptRegistry` with required-variable validation.
 - Registered dataset schemas (`schemas/`) and templates (`dataset_templates/`) are loaded via `SchemaRegistry` and `TemplateRegistry`.
+
+## 4. Provenance & Grounding Guarantees
+
+- **Synthesizer (`synthesizer`):** Unconditionally forces `origin="synthetic"` on every generated record regardless of model-provided values, enforces `batch_size` (rejecting excess records), and reports `generated_count`, `accepted_count`, `rejected_count`, and `excess_rejected_count`.
+- **Researcher (`researcher`):** Restricts returned `sources` to explicitly configured `configured_sources`, rejects unconfigured sources (`rejected_unconfigured_sources`), keeps `license_status="unverified"` without independent legal evidence, and reports `retrieval_performed=False` when retrieval capability is not configured.

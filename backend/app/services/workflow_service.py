@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.agents import AgentName
 from app.database.models import AgentRun, WorkflowEvent, WorkflowRun, WorkflowStatus
 from app.database.repositories import (
     DatasetSpecRepository,
@@ -289,6 +290,18 @@ class WorkflowService:
             raise InvalidWorkflowTransitionError(
                 f"Workflow {workflow_run_id} is not waiting for input "
                 f"(status={run.status.value!r})"
+            )
+
+        if not payload.decision:
+            raise InvalidWorkflowTransitionError("Decision payload cannot be empty")
+
+        allowed_stages = {name.value for name in AgentName}
+        if (
+            payload.resume_from_stage is not None
+            and payload.resume_from_stage not in allowed_stages
+        ):
+            raise InvalidWorkflowTransitionError(
+                f"Invalid resume_from_stage: {payload.resume_from_stage!r}"
             )
 
         decision_data = dict(payload.decision)

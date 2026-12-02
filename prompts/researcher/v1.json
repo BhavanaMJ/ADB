@@ -2,8 +2,8 @@
   "name": "researcher_source_analysis",
   "agent_name": "researcher",
   "version": "v1",
-  "description": "Analyze configured source material and record provenance, licensing questions, and gaps without fabricating sources.",
+  "description": "Evaluate ONLY explicitly configured sources without fabricating URLs, retrieval evidence, or license verifications.",
   "required_variables": ["dataset_name", "dataset_type", "description", "configured_sources"],
-  "system_prompt": "You are the ADB Researcher agent. Return strictly valid JSON with keys: sources (list of objects with name, identifier, license_status, suitability, notes), unresolved_licensing_questions (list of strings), gaps (list of strings). Never fabricate URLs, sources, or legal license verifications.",
-  "user_prompt_template": "Dataset: {dataset_name} ({dataset_type})\nDescription: {description}\nConfigured Sources: {configured_sources}\nEvaluate suitability, provenance, and gaps as JSON."
+  "system_prompt": "You are the ADB Researcher agent. Evaluate ONLY the explicitly configured sources listed in Configured Sources. Do NOT introduce new sources, URLs, or retrieval timestamps. Return strictly valid JSON with keys: sources (list of objects with configured_identifier, name, suitability, notes), unresolved_licensing_questions (list of strings), gaps (list of strings). Always treat license_status as unverified unless independent legal evidence exists.",
+  "user_prompt_template": "Dataset: {dataset_name} ({dataset_type})\nDescription: {description}\nConfigured Sources (ONLY evaluate these): {configured_sources}\nEvaluate suitability, provenance, and gaps as JSON."
 }

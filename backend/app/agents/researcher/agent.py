@@ -1,4 +1,4 @@
-"""Researcher agent: evaluates configured sources, provenance, and licensing gaps."""
+"""Researcher agent: grounds source evaluation strictly in configured inputs."""
 
 import time
 from datetime import datetime, timezone
@@ -22,28 +22,33 @@ class ResearcherInput(BaseModel):
     dataset_type: str = Field(min_length=1)
     description: str = Field(min_length=1)
     configured_sources: list[str] = Field(default_factory=list)
+    retrieval_configured: bool = False
 
 
 class ResearchSourceRecord(BaseModel):
-    """Documented source record with provenance and licensing notes."""
+    """Documented source record strictly tied to a configured source."""
 
+    configured_identifier: str
     name: str
     identifier: str
+    retrieval_status: str = "not_retrieved"
     license_status: str = "unverified"
     suitability: str
     notes: str = ""
 
 
 class ResearcherOutput(BaseModel):
-    """Structured research report without fabricated URLs or legal claims."""
+    """Structured research report without fabricated URLs, timestamps, or legal claims."""
 
+    retrieval_performed: bool = False
     sources: list[ResearchSourceRecord] = Field(default_factory=list)
+    rejected_unconfigured_sources: list[str] = Field(default_factory=list)
     unresolved_licensing_questions: list[str] = Field(default_factory=list)
     gaps: list[str] = Field(default_factory=list)
 
 
 class ResearcherAgent(BaseAgent[ResearcherOutput]):
-    """Agent 2: Evaluates configured source material and records provenance gaps."""
+    """Agent 2: Evaluates configured source material without fabricating external evidence."""
 
     agent_name = AgentName.RESEARCHER
     description = "Gathers and documents source suitability, provenance, and licensing gaps."
@@ -107,21 +112,66 @@ class ResearcherAgent(BaseAgent[ResearcherOutput]):
             )
 
         parsed = llm_res.parsed_json or {}
-        output = ResearcherOutput.model_validate(
-            {
-                "sources": parsed.get("sources", []),
-                "unresolved_licensing_questions": parsed.get(
-                    "unresolved_licensing_questions", []
-                ),
-                "gaps": parsed.get("gaps", []),
-            }
-        )
+        configured_lookup = {s.strip(): s.strip() for s in data.configured_sources if s.strip()}
+        raw_sources = parsed.get("sources") or []
 
+        accepted_sources: list[ResearchSourceRecord] = []
+        rejected_sources: list[str] = []
+
+        if isinstance(raw_sources, list):
+            for item in raw_sources:
+                if not isinstance(item, dict):
+                    continue
+                candidate_id = str(
+                    item.get("configured_identifier")
+                    or item.get("identifier")
+                    or item.get("name")
+                    or ""
+                ).strip()
+                if not candidate_id or candidate_id not in configured_lookup:
+                    rejected_sources.append(candidate_id or "<unnamed>")
+                    continue
+
+                matched = configured_lookup[candidate_id]
+                # Never trust LLM claims of retrieval or legal license verification.
+                accepted_sources.append(
+                    ResearchSourceRecord(
+                        configured_identifier=matched,
+                        name=str(item.get("name") or matched),
+                        identifier=matched,
+                        retrieval_status="not_retrieved",
+                        license_status="unverified",
+                        suitability=str(item.get("suitability") or "unknown"),
+                        notes=str(item.get("notes") or ""),
+                    )
+                )
+
+        unresolved = list(parsed.get("unresolved_licensing_questions") or [])
+        gaps = list(parsed.get("gaps") or [])
         warnings: list[str] = []
+
+        if not data.retrieval_configured:
+            warnings.append(
+                "Source retrieval capability is not configured; "
+                "source retrieval and verification were not performed."
+            )
         if not data.configured_sources:
             warnings.append("No external sources configured; relying on synthetic specification.")
-        if output.unresolved_licensing_questions:
-            warnings.append("Unresolved licensing questions require human verification.")
+        if rejected_sources:
+            warnings.append(
+                f"Rejected {len(rejected_sources)} unconfigured source(s) returned by model: "
+                f"{', '.join(rejected_sources)}"
+            )
+        if unresolved or accepted_sources:
+            warnings.append("Source licenses remain unverified without independent legal evidence.")
+
+        output = ResearcherOutput(
+            retrieval_performed=False,
+            sources=accepted_sources,
+            rejected_unconfigured_sources=rejected_sources,
+            unresolved_licensing_questions=unresolved,
+            gaps=gaps,
+        )
 
         status = (
             AgentExecutionStatus.PASSED_WITH_WARNINGS

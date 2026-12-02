@@ -16,4 +16,4 @@ START -> planner -> researcher -> synthesizer -> curator -> validator -> reviewe
 - **Revision Loops:** If `validator` or `reviewer` requests revisions, the graph routes back to `synthesizer` while `revision_count < max_revisions`. Once `max_revisions` is reached, the workflow pauses in `waiting_for_input` for human intervention.
 - **Blocking & Failure:** Failed mandatory stages halt downstream stages (`status = "failed"`). Blocking reviewer findings route to `waiting_for_input`.
 - **Cancellation:** `check_cancel` is evaluated at node entry; cancellation transitions the workflow to `cancelled`.
-- **Checkpointing:** Compiled with LangGraph `MemorySaver` and synchronized with SQLite `workflow_runs`, `agent_runs`, and `workflow_events`.
+- **Checkpointing:** Compiled with LangGraph's persistent `AsyncSqliteSaver` (`projects/adb_checkpoints.sqlite`) keyed by `thread_id = str(workflow_run_id)`, synchronized with SQLite `workflow_runs`, `agent_runs`, and `workflow_events`. On resume from `waiting_for_input`, prior checkpointed state (plan, research, generated/curated records) is preserved.

@@ -2,17 +2,23 @@
 
 ## 1. Overview
 
-`backend/worker/runner.py` implements `WorkflowWorker`, an in-process async background worker started and stopped cleanly during FastAPI's `lifespan`.
+`backend/worker/runner.py` implements `WorkflowWorker`, a durable async background worker backed by SQLite job claiming and LangGraph's persistent `AsyncSqliteSaver` checkpointer.
 
-## 2. Execution Flow
+## 2. Authoritative Queue, Atomic Claim & Checkpointing
 
-1. `POST /api/v1/projects/{project_id}/workflows` validates project/specification ownership, checks for active duplicate workflows, persists a `WorkflowRun` (`status="pending"`), enqueues the UUID, and returns `202 Accepted` immediately.
-2. `WorkflowWorker._consume_loop()` dequeues the `workflow_run_id`, updates `WorkflowRun` to `running`, builds `AgentExecutionContext`, and executes the compiled LangGraph workflow outside the HTTP request lifecycle.
-3. Callbacks persist every `AgentRun` (excluding raw record blobs) and `WorkflowEvent` transition to SQLite.
-4. On completion, pause (`waiting_for_input`), cancellation, or unhandled exception, `WorkflowRun` is updated atomically with final status, timestamps, warnings, errors, and `output_summary`.
+1. `POST /api/v1/projects/{project_id}/workflows` validates project/specification ownership, checks for active duplicate workflows, persists a `WorkflowRun` (`status="pending"`) in SQLite, wakes the worker, and returns `202 Accepted`.
+2. `WorkflowWorker._consume_loop()` polls SQLite via `WorkflowRepository.claim_next_pending()`, which uses an atomic conditional SQL `UPDATE` (`WHERE id = :id AND status = 'pending' AND cancellation_requested = false`). Two workers cannot claim the same workflow concurrently.
+3. Execution uses `AsyncSqliteSaver` (`projects/adb_checkpoints.sqlite`) keyed by `thread_id = str(workflow_run_id)`.
+4. Artifact writes in `SynthesizerAgent` (`batch-rev-{revision_count}.json`) and `ExporterAgent` (`export_handoff_manifest.json`) use deterministic paths with `overwrite=True` so checkpoint recovery is idempotent.
 
-## 3. Concurrency & Duplicate Protection
+## 3. Startup Recovery & Graceful Shutdown
 
-- `WorkflowRepository.get_active_for_spec()` prevents starting duplicate active workflows for the same specification.
-- `WorkflowWorker._active_ids` prevents duplicate in-memory enqueueing of the same `workflow_run_id`.
-- `asyncio.Queue` is bound to the active event loop in `start()` and cleared in `stop()`.
+- On `start()`, `WorkflowWorker.recover_on_startup()` inspects all `RUNNING` workflows:
+  - If `cancellation_requested=True`, transitions to `cancelled`.
+  - If a persistent LangGraph checkpoint exists for `thread_id`, resets `status` to `pending` (`recovery_queued` event) so the worker resumes from the checkpoint.
+  - If no checkpoint exists, marks `status="failed"` with an explicit error so no workflow remains stuck in `running`.
+- On `stop()`, polling stops cleanly without discarding persisted `pending` rows in SQLite; a new worker instance discovers and executes them on startup.
+
+## 4. Limitations
+
+- `WorkflowWorker` uses SQLite-backed polling and `AsyncSqliteSaver`; horizontal multi-host scaling in later cloud phases will replace SQLite polling with a distributed queue and PostgreSQL checkpointer.

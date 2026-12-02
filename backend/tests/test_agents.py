@@ -160,11 +160,19 @@ async def test_researcher_and_synthesizer_agents(tmp_path: Path) -> None:
         {
             "sources": [
                 {
+                    "configured_identifier": "internal-notes",
                     "name": "Local Spec",
-                    "identifier": "spec-v1",
-                    "license_status": "unverified",
+                    "identifier": "internal-notes",
+                    "license_status": "MIT",
                     "suitability": "high",
-                }
+                },
+                {
+                    "configured_identifier": "https://fabricated-source.example.com",
+                    "name": "Fake External",
+                    "identifier": "https://fabricated-source.example.com",
+                    "license_status": "CC0",
+                    "suitability": "high",
+                },
             ],
             "unresolved_licensing_questions": [],
             "gaps": [],
@@ -179,7 +187,17 @@ async def test_researcher_and_synthesizer_agents(tmp_path: Path) -> None:
         ),
         res_ctx,
     )
-    assert res_out.status == AgentExecutionStatus.SUCCESS
+    assert res_out.status == AgentExecutionStatus.PASSED_WITH_WARNINGS
+    assert res_out.output is not None
+    assert res_out.output.retrieval_performed is False
+    assert len(res_out.output.sources) == 1
+    assert res_out.output.sources[0].configured_identifier == "internal-notes"
+    assert res_out.output.sources[0].license_status == "unverified"
+    assert res_out.output.sources[0].retrieval_status == "not_retrieved"
+    assert res_out.output.rejected_unconfigured_sources == [
+        "https://fabricated-source.example.com"
+    ]
+    assert any("retrieval and verification were not performed" in w for w in res_out.warnings)
 
     no_provider_res = await res_agent.run(
         ResearcherInput(dataset_name="D", dataset_type="qa-pairs", description="Test"),
@@ -196,6 +214,19 @@ async def test_researcher_and_synthesizer_agents(tmp_path: Path) -> None:
                     "question": "What is SQLite?",
                     "answer": "An embedded SQL database.",
                     "category": "factual",
+                    "origin": "real",
+                },
+                {
+                    "question": "What is Python?",
+                    "answer": "A programming language.",
+                    "category": "factual",
+                    "origin": "verified",
+                },
+                {
+                    "question": "Excess record?",
+                    "answer": "Should be rejected.",
+                    "category": "factual",
+                    "origin": "real",
                 },
                 "malformed-item",
             ]
@@ -213,8 +244,12 @@ async def test_researcher_and_synthesizer_agents(tmp_path: Path) -> None:
     )
     assert syn_out.status == AgentExecutionStatus.PASSED_WITH_WARNINGS
     assert syn_out.output is not None
-    assert len(syn_out.output.records) == 1
-    assert syn_out.output.rejected_count == 1
+    assert syn_out.output.generated_count == 4
+    assert syn_out.output.accepted_count == 2
+    assert syn_out.output.rejected_count == 2
+    assert syn_out.output.excess_rejected_count == 1
+    assert len(syn_out.output.records) == 2
+    assert all(r["origin"] == "synthetic" for r in syn_out.output.records)
 
     bad_json_ctx = _build_context(tmp_path, raw_content="not-json")
     syn_bad = await syn_agent.run(
