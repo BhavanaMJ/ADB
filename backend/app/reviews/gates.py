@@ -198,8 +198,9 @@ class ReleaseGateEngine:
             )
 
         reasons: list[str] = []
+        reasons.extend(self._check_rights_coverage(evidence, rights_reviews))
         needs_rev = False
-        if not rights_reviews:
+        if not rights_reviews and not reasons:
             reasons.append("Acquired source dependencies present without rights review records.")
         for rr in rights_reviews:
             if rr.license_evidence_status == "conflicting":
@@ -269,8 +270,9 @@ class ReleaseGateEngine:
             )
 
         reasons: list[str] = []
+        reasons.extend(self._check_rights_coverage(evidence, rights_reviews))
         needs_rev = False
-        if not rights_reviews:
+        if not rights_reviews and not reasons:
             reasons.append("Acquired source dependencies present without rights review records.")
         for rr in rights_reviews:
             if rr.license_evidence_status == "conflicting":
@@ -328,6 +330,18 @@ class ReleaseGateEngine:
                 gate_name="attribution",
                 status="not_applicable",
                 reasons=["Synthetic-only dataset; acquired-source attribution not applicable."],
+                export_version=case.export_version,
+                export_digest=case.export_digest,
+                evaluated_at=now_iso,
+            )
+
+        coverage_errors = self._check_rights_coverage(evidence, rights_reviews)
+        if coverage_errors:
+            return GateResultResponse(
+                gate_name="attribution",
+                status="blocked",
+                reasons=coverage_errors,
+                evidence_references=[str(rr.acquired_source_item_id) for rr in rights_reviews],
                 export_version=case.export_version,
                 export_digest=case.export_digest,
                 evaluated_at=now_iso,
@@ -404,6 +418,29 @@ class ReleaseGateEngine:
             export_digest=case.export_digest,
             evaluated_at=now_iso,
         )
+
+    @staticmethod
+    def _check_rights_coverage(
+        evidence: VerifiedEvidenceBundle, rights_reviews: list[RightsReview]
+    ) -> list[str]:
+        expected_ids = {
+            str(s["acquired_source_item_id"])
+            for s in evidence.acquired_sources
+            if s.get("acquired_source_item_id")
+        }
+        covered_ids = {str(rr.acquired_source_item_id) for rr in rights_reviews}
+        errors: list[str] = []
+        missing = sorted(expected_ids - covered_ids)
+        extra = sorted(covered_ids - expected_ids)
+        if missing:
+            errors.append(
+                f"Missing rights review record(s) for acquired source(s): {', '.join(missing)}."
+            )
+        if extra:
+            errors.append(
+                f"Unrelated rights review record(s) not represented in export: {', '.join(extra)}."
+            )
+        return errors
 
     @staticmethod
     def _unresolved_critical_chatgpt_findings(

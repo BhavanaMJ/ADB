@@ -106,14 +106,27 @@ def _seed_exported_workflow(
         for idx, spec_item in enumerate(acquired_items, start=1):
             item_id = uuid.uuid4()
             prov_rel = f"01_research/acquisitions/{acq_run.id}/items/{item_id}.provenance.json"
+            asset_rel = f"01_research/acquisitions/{acq_run.id}/items/{item_id}.png"
             asset_bytes = f"asset-{idx}".encode()
             sha = hashlib.sha256(asset_bytes).hexdigest()
+            if not spec_item.get("skip_asset_file"):
+                storage.save_file(proj.slug, asset_rel, asset_bytes, overwrite=True)
             if not spec_item.get("skip_prov_file"):
                 prov_sha = "0" * 64 if spec_item.get("corrupt_prov_sha") else sha
                 storage.save_file(
                     proj.slug,
                     prov_rel,
-                    json.dumps({"source_item_id": str(item_id), "sha256": prov_sha}),
+                    json.dumps(
+                        {
+                            "source_item_id": str(item_id),
+                            "project_id": str(proj.id),
+                            "acquisition_run_id": str(acq_run.id),
+                            "provider": spec_item.get("provider", "openverse"),
+                            "provider_item_id": spec_item.get("provider_item_id", f"src-{idx}"),
+                            "relative_storage_path": asset_rel,
+                            "sha256": prov_sha,
+                        }
+                    ),
                     overwrite=True,
                 )
             db.add(
@@ -133,7 +146,7 @@ def _seed_exported_workflow(
                     license_evidence_status=spec_item.get(
                         "license_evidence_status", LicenseEvidenceStatus.REPORTED.value
                     ),
-                    relative_storage_path=f"01_research/acquisitions/{acq_run.id}/items/{item_id}.png",
+                    relative_storage_path=asset_rel,
                     provenance_path=None if spec_item.get("missing_prov_path") else prov_rel,
                     file_checksum=sha,
                     file_size_bytes=len(asset_bytes),
@@ -851,5 +864,218 @@ def test_phase6_api_routes_and_immutable_audit(tmp_path: Path) -> None:
 
     with sf() as db:
         assert db.query(AuditEvent).count() >= 4
+
+    engine.dispose()
+
+
+def test_modified_and_missing_acquired_asset_blocked(tmp_path: Path) -> None:
+    """Tests A & B: Modified or missing acquired asset fails verification and blocks release."""
+    engine, sf, storage, _ = _build_env(tmp_path)
+    with sf() as db:
+        # Test A: Modified acquired asset bytes while DB checksum & provenance JSON stay original
+        p1, slug1, wf1, acq1 = _seed_exported_workflow(
+            db,
+            storage,
+            project_name="ModAsset",
+            acquired_items=[{"provider_item_id": "mod-1", "creator": "Alice"}],
+        )
+        svc = ReviewGovernanceService(db, storage)
+        case1 = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p1),
+                workflow_run_id=str(wf1),
+                export_version=1,
+                intended_use="internal_evaluation",
+                operator_id="op-1",
+            )
+        )
+        item1 = db.get(AcquiredSourceItem, acq1[0])
+        assert item1 is not None and item1.relative_storage_path is not None
+        storage.save_file(slug1, item1.relative_storage_path, b"tampered-asset", overwrite=True)
+
+        ev1 = svc.get_evidence(uuid.UUID(case1.id))
+        assert ev1.acquired_sources[0]["provenance_verified"] is False
+        assert "SHA-256 mismatch" in str(ev1.acquired_sources[0]["provenance_error"])
+        gates1 = svc.evaluate_gates(uuid.UUID(case1.id))
+        assert not gates1.release_eligible
+        ev_g1 = next(g for g in gates1.gates if g.gate_name == "evidence_integrity")
+        assert ev_g1.status == "blocked"
+        assert next(g for g in gates1.gates if g.gate_name == "provenance").status == "blocked"
+
+        # Test B: Missing acquired asset file with valid DB checksum & provenance JSON
+        p2, slug2, wf2, acq2 = _seed_exported_workflow(
+            db,
+            storage,
+            project_name="MissAsset",
+            acquired_items=[{"provider_item_id": "miss-1", "creator": "Bob"}],
+        )
+        case2 = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p2),
+                workflow_run_id=str(wf2),
+                export_version=1,
+                intended_use="internal_evaluation",
+                operator_id="op-1",
+            )
+        )
+        item2 = db.get(AcquiredSourceItem, acq2[0])
+        assert item2 is not None and item2.relative_storage_path is not None
+        storage._backend.delete_file(slug2, item2.relative_storage_path)
+
+        ev2 = svc.get_evidence(uuid.UUID(case2.id))
+        assert ev2.acquired_sources[0]["provenance_verified"] is False
+        assert "Missing acquired asset" in str(ev2.acquired_sources[0]["provenance_error"])
+        gates2 = svc.evaluate_gates(uuid.UUID(case2.id))
+        assert not gates2.release_eligible
+        assert next(g for g in gates2.gates if g.gate_name == "provenance").status == "blocked"
+
+    engine.dispose()
+
+
+def test_mixed_declared_and_undeclared_source_dependencies_blocked(tmp_path: Path) -> None:
+    """Test C: Undeclared source dependency in JSONL is detected when acquired_sources != []."""
+    engine, sf, storage, _ = _build_env(tmp_path)
+    with sf() as db:
+        p1, _, wf1, _ = _seed_exported_workflow(
+            db,
+            storage,
+            project_name="MixedDeps",
+            acquired_items=[{"provider_item_id": "declared-1", "creator": "Alice"}],
+            records=[
+                {
+                    "record_id": "rec-ok",
+                    "question": "What is solar PV?",
+                    "answer": "Photovoltaic power.",
+                    "category": "energy",
+                    "origin": "sourced",
+                    "source_item_id": "declared-1",
+                },
+                {
+                    "record_id": "rec-sneaky",
+                    "question": "What is wind?",
+                    "answer": "Wind energy.",
+                    "category": "energy",
+                    "origin": "synthetic",
+                    "source_url": "https://undeclared.example.com/secret.pdf",
+                },
+            ],
+        )
+        svc = ReviewGovernanceService(db, storage)
+        case = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p1),
+                workflow_run_id=str(wf1),
+                export_version=1,
+                intended_use="internal_evaluation",
+                operator_id="op-1",
+            )
+        )
+        ev = svc.get_evidence(uuid.UUID(case.id))
+        assert ev.synthetic_has_source_dependency is True
+        assert any("undeclared.example.com" in e for e in ev.integrity_errors)
+        gates = svc.evaluate_gates(uuid.UUID(case.id))
+        assert not gates.release_eligible
+        assert next(g for g in gates.gates if g.gate_name == "provenance").status == "blocked"
+        ev_g = next(g for g in gates.gates if g.gate_name == "evidence_integrity")
+        assert ev_g.status == "blocked"
+
+    engine.dispose()
+
+
+def test_rights_review_coverage_mismatch_blocks_and_valid_coverage_passes(tmp_path: Path) -> None:
+    """Tests D & E: Missing RightsReview row blocks rights gates; complete coverage passes."""
+    from app.database.models.review import RightsReview
+
+    engine, sf, storage, _ = _build_env(tmp_path)
+    with sf() as db:
+        p1, _, wf1, acq1 = _seed_exported_workflow(
+            db,
+            storage,
+            project_name="RightsCov",
+            acquired_items=[
+                {"provider_item_id": "src-1", "creator": "Alice"},
+                {"provider_item_id": "src-2", "creator": "Bob"},
+            ],
+            records=[
+                {
+                    "record_id": "rec-1",
+                    "question": "Q1?",
+                    "answer": "A1.",
+                    "category": "energy",
+                    "origin": "sourced",
+                    "source_item_id": "src-1",
+                },
+                {
+                    "record_id": "rec-2",
+                    "question": "Q2?",
+                    "answer": "A2.",
+                    "category": "energy",
+                    "origin": "sourced",
+                    "source_item_id": "src-2",
+                },
+            ],
+        )
+        svc = ReviewGovernanceService(db, storage)
+        case = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p1),
+                workflow_run_id=str(wf1),
+                export_version=1,
+                intended_use="commercial_use",
+                operator_id="op-1",
+            )
+        )
+        svc.record_quality_decision(
+            uuid.UUID(case.id),
+            QualityDecisionRequest(operator_id="op-1", decision="approved", rationale="ok"),
+        )
+        svc.record_rights_decisions(
+            uuid.UUID(case.id),
+            RightsDecisionsRequest(
+                operator_id="op-1",
+                decisions=[
+                    SingleRightsDecisionInput(
+                        acquired_source_item_id=str(acq1[0]),
+                        commercial_use_decision="approved_with_conditions",
+                        redistribution_decision="approved_with_conditions",
+                        rationale="CC-BY",
+                    ),
+                    SingleRightsDecisionInput(
+                        acquired_source_item_id=str(acq1[1]),
+                        commercial_use_decision="approved_with_conditions",
+                        redistribution_decision="approved_with_conditions",
+                        rationale="CC-BY",
+                    ),
+                ],
+            ),
+        )
+        # Test E: Valid complete coverage passes all prerequisite gates
+        gates_ok = svc.evaluate_gates(uuid.UUID(case.id))
+        assert next(g for g in gates_ok.gates if g.gate_name == "commercial_use").status == "passed"
+        assert next(g for g in gates_ok.gates if g.gate_name == "redistribution").status == "passed"
+
+        # Test D: Remove one RightsReview row -> coverage mismatch blocks rights & release
+        rr_to_del = (
+            db.query(RightsReview)
+            .filter(
+                RightsReview.review_case_id == uuid.UUID(case.id),
+                RightsReview.acquired_source_item_id == acq1[1],
+            )
+            .one()
+        )
+        db.delete(rr_to_del)
+        db.commit()
+
+        gates_miss = svc.evaluate_gates(uuid.UUID(case.id))
+        comm_miss = next(g for g in gates_miss.gates if g.gate_name == "commercial_use")
+        redist_miss = next(g for g in gates_miss.gates if g.gate_name == "redistribution")
+        assert comm_miss.status == "blocked"
+        assert redist_miss.status == "blocked"
+        assert any("Missing rights review record" in r for r in comm_miss.reasons)
+        with pytest.raises(GateBlockedError):
+            svc.approve_release(
+                uuid.UUID(case.id),
+                ReleaseApprovalRequest(operator_id="op-1", rationale="should block"),
+            )
 
     engine.dispose()

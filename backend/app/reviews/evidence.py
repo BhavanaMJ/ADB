@@ -29,6 +29,30 @@ def _safe_rel_path(rel_path: str) -> str:
     return clean
 
 
+def _extract_record_dependencies(rec: dict[str, Any]) -> set[str]:
+    """Extract normalized upstream source dependency references from an exported record."""
+    deps: set[str] = set()
+    dep_keys = (
+        "source_item_id",
+        "acquired_source_item_id",
+        "source_url",
+        "upstream_source",
+        "source_item_ids",
+        "acquired_source_item_ids",
+        "source_urls",
+        "upstream_sources",
+    )
+    for key in dep_keys:
+        raw = rec.get(key)
+        if isinstance(raw, str) and raw.strip():
+            deps.add(raw.strip())
+        elif isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, str) and entry.strip():
+                    deps.add(entry.strip())
+    return deps
+
+
 class EvidenceCollector:
     """Collects and verifies immutable export, quality, benchmark, and provenance evidence."""
 
@@ -213,28 +237,10 @@ class EvidenceCollector:
                     f"Cross-project acquired source item {sid} referenced by export."
                 )
                 continue
-            prov_verified = False
-            prov_error: str | None = None
-            if not item.provenance_path or not item.file_checksum:
-                prov_error = "Missing provenance_path or file_checksum."
-            else:
-                try:
-                    prov_bytes = self._storage.read_file(
-                        project.slug, _safe_rel_path(item.provenance_path)
-                    )
-                    prov_json = json.loads(prov_bytes.decode("utf-8"))
-                    if str(prov_json.get("sha256") or "") != item.file_checksum:
-                        prov_error = "Provenance SHA-256 does not match acquired asset checksum."
-                    else:
-                        prov_verified = True
-                except FileNotFoundStorageError:
-                    prov_error = f"Missing provenance file: {item.provenance_path}"
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    prov_error = f"Corrupt provenance file {item.provenance_path}: {exc}"
-
+            prov_verified, prov_error = self._verify_acquired_source_item(project.slug, item)
             if prov_error:
                 integrity_errors.append(
-                    f"Provenance verification failed for {item.provider_item_id}: {prov_error}"
+                    f"Source verification failed for {item.provider_item_id}: {prov_error}"
                 )
 
             acquired_sources.append(
@@ -256,27 +262,38 @@ class EvidenceCollector:
                 }
             )
 
-        # Inspect exported JSONL for synthetic vs upstream source dependency claims
-        synthetic_has_source_dependency = False
-        if exported_jsonl_paths:
+        # Inspect every exported JSONL record for source-dependency claims and reconcile
+        declared_refs: set[str] = set()
+        for src in acquired_sources:
+            for key in (
+                "acquired_source_item_id",
+                "provider_item_id",
+                "source_page_url",
+                "original_media_url",
+            ):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    declared_refs.add(val.strip())
+
+        discovered_deps: set[str] = set()
+        for jsonl_rel in exported_jsonl_paths:
             try:
-                jsonl_bytes = self._storage.read_file(project.slug, exported_jsonl_paths[0])
+                jsonl_bytes = self._storage.read_file(project.slug, jsonl_rel)
                 for line in jsonl_bytes.decode("utf-8").splitlines():
                     if not line.strip():
                         continue
                     rec = json.loads(line)
                     if isinstance(rec, dict):
-                        has_dep = bool(
-                            rec.get("source_item_id")
-                            or rec.get("acquired_source_item_id")
-                            or rec.get("source_url")
-                            or rec.get("upstream_source")
-                        )
-                        if has_dep and not acquired_sources:
-                            synthetic_has_source_dependency = True
-                            break
+                        discovered_deps.update(_extract_record_dependencies(rec))
             except (FileNotFoundStorageError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
+
+        undeclared_deps = sorted(discovered_deps - declared_refs)
+        synthetic_has_source_dependency = len(undeclared_deps) > 0
+        for dep in undeclared_deps:
+            integrity_errors.append(
+                f"Undeclared or unverified source dependency in exported record: {dep!r}"
+            )
 
         synthetic_only = (
             len(acquired_sources) == 0
@@ -370,3 +387,81 @@ class EvidenceCollector:
         if isinstance(fallback, dict) and fallback:
             return fallback
         return None
+
+    def _verify_acquired_source_item(
+        self, project_slug: str, item: AcquiredSourceItem
+    ) -> tuple[bool, str | None]:
+        """Verify actual acquired asset bytes, size, checksum, and provenance metadata."""
+        if not item.relative_storage_path or not item.relative_storage_path.strip():
+            return False, "Missing relative_storage_path on acquired source item."
+        if not item.file_checksum or len(item.file_checksum.strip()) != 64:
+            return False, "Missing or invalid file_checksum on acquired source item."
+        if not item.provenance_path or not item.provenance_path.strip():
+            return False, "Missing provenance_path on acquired source item."
+
+        try:
+            asset_rel = _safe_rel_path(item.relative_storage_path)
+            prov_rel = _safe_rel_path(item.provenance_path)
+        except EvidenceIntegrityError as exc:
+            return False, str(exc)
+
+        try:
+            asset_bytes = self._storage.read_file(project_slug, asset_rel)
+        except FileNotFoundStorageError:
+            return False, f"Missing acquired asset file: {asset_rel}"
+
+        actual_sha = _sha256_bytes(asset_bytes)
+        if actual_sha != item.file_checksum:
+            return (
+                False,
+                f"Acquired asset SHA-256 mismatch for {asset_rel}: "
+                f"expected {item.file_checksum}, got {actual_sha}.",
+            )
+        if len(asset_bytes) != item.file_size_bytes:
+            return (
+                False,
+                f"Acquired asset size mismatch for {asset_rel}: "
+                f"expected {item.file_size_bytes}, got {len(asset_bytes)}.",
+            )
+
+        try:
+            prov_bytes = self._storage.read_file(project_slug, prov_rel)
+            prov_json = json.loads(prov_bytes.decode("utf-8"))
+        except FileNotFoundStorageError:
+            return False, f"Missing provenance file: {prov_rel}"
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return False, f"Corrupt provenance file {prov_rel}: {exc}"
+
+        if not isinstance(prov_json, dict):
+            return False, f"Provenance file {prov_rel} is not a JSON object."
+        if str(prov_json.get("source_item_id") or "") != str(item.id):
+            return False, "Provenance source_item_id does not match acquired source item."
+        if (
+            prov_json.get("project_id") is not None
+            and str(prov_json.get("project_id")) != str(item.project_id)
+        ):
+            return False, "Provenance project_id does not match acquired source item."
+        if (
+            prov_json.get("acquisition_run_id") is not None
+            and str(prov_json.get("acquisition_run_id")) != str(item.acquisition_run_id)
+        ):
+            return False, "Provenance acquisition_run_id does not match acquired source item."
+        if (
+            prov_json.get("provider") is not None
+            and str(prov_json.get("provider")) != item.provider
+        ):
+            return False, "Provenance provider does not match acquired source item."
+        if (
+            prov_json.get("provider_item_id") is not None
+            and str(prov_json.get("provider_item_id")) != item.provider_item_id
+        ):
+            return False, "Provenance provider_item_id does not match acquired source item."
+        if (
+            prov_json.get("relative_storage_path") is not None
+            and str(prov_json.get("relative_storage_path")) != asset_rel
+        ):
+            return False, "Provenance relative_storage_path does not match acquired asset."
+        if str(prov_json.get("sha256") or "") != item.file_checksum:
+            return False, "Provenance SHA-256 does not match acquired asset checksum."
+
+        return True, None
