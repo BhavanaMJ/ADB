@@ -10,6 +10,7 @@ vi.mock("./api/client", () => ({
     getMe: vi.fn(),
     login: vi.fn(),
     logout: vi.fn(),
+    changePassword: vi.fn(),
     getSystemHealth: vi.fn(),
     listProjects: vi.fn(),
     listLLMProviders: vi.fn(),
@@ -151,6 +152,58 @@ describe("Phase 7 Auth & Admin UI", () => {
         role: "REVIEWER",
       })
     );
+  });
+
+  it("forces password change on session restoration until password is updated", async () => {
+    const resetUser: AuthUser = {
+      ...adminUser,
+      id: "u-3",
+      username: "alice",
+      email: "alice@example.com",
+      system_role: "USER",
+      must_reset_password: true,
+    };
+    const clearedUser: AuthUser = { ...resetUser, must_reset_password: false };
+
+    mockedClient.getMe.mockResolvedValue({
+      user: resetUser,
+      csrf_token: "csrf-reset",
+      expires_at: "2026-12-03T00:00:00Z",
+    });
+    mockedClient.changePassword.mockResolvedValue({
+      user: clearedUser,
+      csrf_token: "csrf-reset",
+      expires_at: "2026-12-03T00:00:00Z",
+    });
+
+    render(<App />);
+
+    expect(
+      await screen.findByText("Password Change Required")
+    ).toBeInTheDocument();
+    expect(mockedClient.listProjects).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Current Password"), {
+      target: { value: "TempPassword123!" },
+    });
+    fireEvent.change(screen.getByLabelText("New Password"), {
+      target: { value: "AliceNewPassword123!" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm New Password"), {
+      target: { value: "AliceNewPassword123!" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Update Password" }));
+
+    await waitFor(() =>
+      expect(mockedClient.changePassword).toHaveBeenCalledWith(
+        "TempPassword123!",
+        "AliceNewPassword123!"
+      )
+    );
+    expect(
+      await screen.findByText("Autonomous Dataset Builder")
+    ).toBeInTheDocument();
+    expect(mockedClient.listProjects).toHaveBeenCalled();
   });
 });
 

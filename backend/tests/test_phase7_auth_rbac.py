@@ -493,3 +493,211 @@ def test_phase7_alembic_migration_preserves_phase6_history() -> None:
             env=env,
             check=True,
         )
+
+
+def test_bootstrap_cli_env_vars_and_default_disabled(tmp_path: Path) -> None:
+    """Documented AUTH_BOOTSTRAP_* env vars work via CLI and bootstrap defaults to disabled."""
+    backend_dir = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "bootstrap.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite:///{db_path}"
+    env["ADB_WORKSPACE_ROOT"] = str(tmp_path)
+    for key in (
+        "AUTH_BOOTSTRAP_ENABLED",
+        "AUTH_BOOTSTRAP_ADMIN_USERNAME",
+        "AUTH_BOOTSTRAP_ADMIN_EMAIL",
+        "AUTH_BOOTSTRAP_ADMIN_PASSWORD",
+    ):
+        env.pop(key, None)
+
+    # Create schema first
+    subprocess.run(
+        [".venv/bin/alembic", "upgrade", "head"],
+        cwd=backend_dir,
+        env=env,
+        check=True,
+    )
+
+    # Default (disabled) refuses bootstrap
+    default_settings = Settings(_env_file=None)
+    assert default_settings.auth_bootstrap_enabled is False
+    refused = subprocess.run(
+        [".venv/bin/python", "-m", "app.auth.bootstrap"],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode == 1
+    assert "AUTH_BOOTSTRAP_ENABLED=true" in refused.stderr
+
+    # Documented AUTH_BOOTSTRAP_* env vars succeed
+    env["AUTH_BOOTSTRAP_ENABLED"] = "true"
+    env["AUTH_BOOTSTRAP_ADMIN_USERNAME"] = "cliadmin"
+    env["AUTH_BOOTSTRAP_ADMIN_EMAIL"] = "cliadmin@example.local"
+    env["AUTH_BOOTSTRAP_ADMIN_PASSWORD"] = "CliStrongPassword123!"
+    ok = subprocess.run(
+        [".venv/bin/python", "-m", "app.auth.bootstrap"],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0
+    assert "cliadmin" in ok.stdout
+    assert "CliStrongPassword123!" not in ok.stdout
+    assert "CliStrongPassword123!" not in ok.stderr
+
+    eng = create_db_engine(f"sqlite:///{db_path}")
+    with eng.connect() as conn:
+        row = conn.execute(
+            select(User.username, User.system_role, User.must_reset_password)
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "cliadmin"
+        assert row[1] == SystemRole.ADMIN.value
+        assert row[2] == 0
+    eng.dispose()
+
+
+def test_forced_password_reset_blocks_protected_routes_until_changed(tmp_path: Path) -> None:
+    """Admin reset revokes sessions, blocks protected routes, and clears only after valid change."""
+    _, sf, _, client = _build_auth_test_app(tmp_path / "reset", rate_limit_enabled=False)
+    with client:
+        with sf() as db:
+            AuthService(db).bootstrap_first_admin(
+                username="adm", email="adm@example.com", password="AdminPassword123!"
+            )
+
+        admin_csrf = _login(client, "adm", "AdminPassword123!")
+        client.headers["X-CSRF-Token"] = admin_csrf
+
+        # Create normal user and project
+        r_user = client.post(
+            "/api/v1/auth/users",
+            json={
+                "username": "alice",
+                "email": "alice@example.com",
+                "password": "InitialPassword123!",
+                "system_role": "USER",
+            },
+        )
+        assert r_user.status_code == 201
+        alice_id = r_user.json()["id"]
+
+        r_proj = client.post("/api/v1/projects", json={"name": "ResetProj", "category": "qa"})
+        assert r_proj.status_code == 201
+        proj_id = r_proj.json()["id"]
+        assert (
+            client.post(
+                f"/api/v1/projects/{proj_id}/memberships",
+                json={"user_id": alice_id, "role": "CONTRIBUTOR"},
+            ).status_code
+            == 201
+        )
+        assert client.post("/api/v1/auth/logout").status_code == 204
+
+        # Alice logs in normally first
+        alice_csrf_1 = _login(client, "alice", "InitialPassword123!")
+        client.headers["X-CSRF-Token"] = alice_csrf_1
+        assert client.get("/api/v1/projects").status_code == 200
+        old_session_cookie = client.cookies.get("adb_session")
+        assert old_session_cookie is not None
+        assert client.post("/api/v1/auth/logout").status_code == 204
+
+        # Re-seed an active session for Alice, then have admin reset her password
+        alice_csrf_before = _login(client, "alice", "InitialPassword123!")
+        old_cookie_before_reset = client.cookies.get("adb_session")
+        assert old_cookie_before_reset is not None
+        assert alice_csrf_before
+
+        # Admin logs in on a separate client/cookie jar (clear cookies to switch user)
+        client.cookies.clear()
+        client.headers.pop("X-CSRF-Token", None)
+        admin_csrf2 = _login(client, "adm", "AdminPassword123!")
+        client.headers["X-CSRF-Token"] = admin_csrf2
+        r_reset = client.post(
+            f"/api/v1/auth/users/{alice_id}/reset-password",
+            json={"new_password": "TempPassword123!", "must_reset_password": True},
+        )
+        assert r_reset.status_code == 200
+        assert r_reset.json()["must_reset_password"] is True
+        assert client.post("/api/v1/auth/logout").status_code == 204
+
+        # Old session for Alice was revoked
+        client.cookies.set("adb_session", old_cookie_before_reset)
+        assert client.get("/api/v1/auth/me").status_code == 401
+        client.cookies.clear()
+
+        # Alice logs in with temporary password -> must_reset_password=True
+        alice_csrf = _login(client, "alice", "TempPassword123!")
+        client.headers["X-CSRF-Token"] = alice_csrf
+        r_me = client.get("/api/v1/auth/me")
+        assert r_me.status_code == 200
+        assert r_me.json()["user"]["must_reset_password"] is True
+
+        # Protected project routes are blocked while must_reset_password=True
+        assert client.get("/api/v1/projects").status_code == 403
+        assert client.get(f"/api/v1/projects/{proj_id}").status_code == 403
+        assert (
+            client.post(
+                "/api/v1/projects",
+                json={"name": "BlockedProj", "category": "qa"},
+            ).status_code
+            == 403
+        )
+
+        # Invalid current password does not change credentials or clear flag
+        r_bad_pw = client.post(
+            "/api/v1/auth/change-password",
+            json={
+                "current_password": "WrongPassword123!",
+                "new_password": "AliceNewPassword123!",
+            },
+        )
+        assert r_bad_pw.status_code == 401
+        assert client.get("/api/v1/auth/me").json()["user"]["must_reset_password"] is True
+        assert client.get("/api/v1/projects").status_code == 403
+
+        # CSRF is still enforced on change-password
+        del client.headers["X-CSRF-Token"]
+        assert (
+            client.post(
+                "/api/v1/auth/change-password",
+                json={
+                    "current_password": "TempPassword123!",
+                    "new_password": "AliceNewPassword123!",
+                },
+            ).status_code
+            == 403
+        )
+
+        # Valid change-password succeeds and clears must_reset_password
+        client.headers["X-CSRF-Token"] = alice_csrf
+        r_change = client.post(
+            "/api/v1/auth/change-password",
+            json={
+                "current_password": "TempPassword123!",
+                "new_password": "AliceNewPassword123!",
+            },
+        )
+        assert r_change.status_code == 200
+        assert r_change.json()["user"]["must_reset_password"] is False
+        assert "AliceNewPassword123!" not in r_change.text
+        assert "TempPassword123!" not in r_change.text
+
+        # Logout and login with new password -> full access restored
+        assert client.post("/api/v1/auth/logout").status_code == 204
+        new_csrf = _login(client, "alice", "AliceNewPassword123!")
+        client.headers["X-CSRF-Token"] = new_csrf
+        assert client.get("/api/v1/projects").status_code == 200
+        assert (
+            client.post(
+                "/api/v1/projects",
+                json={"name": "UnlockedProj", "category": "qa"},
+            ).status_code
+            == 201
+        )
+

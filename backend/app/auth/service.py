@@ -16,6 +16,7 @@ from app.auth.exceptions import (
 )
 from app.auth.models import (
     AuthSessionResponse,
+    PasswordChangeRequest,
     PasswordResetRequest,
     ProjectMembershipRequest,
     ProjectMembershipResponse,
@@ -192,6 +193,33 @@ class AuthService:
         self._db.commit()
         self._db.refresh(user)
         return self.to_user_response(user)
+
+    def change_password(
+        self,
+        user: User,
+        req: PasswordChangeRequest,
+        *,
+        current_session: UserSession | None = None,
+    ) -> User:
+        """Verify current password, update hash, and clear must_reset_password."""
+        if not verify_password(req.current_password, user.password_hash):
+            raise AuthenticationFailedError("Current password is incorrect.")
+        user.password_hash = hash_password(req.new_password)
+        user.must_reset_password = False
+        now = utc_now()
+        other_sessions = self._db.scalars(
+            select(UserSession).where(
+                UserSession.user_id == user.id,
+                UserSession.revoked_at.is_(None),
+            )
+        ).all()
+        for sess in other_sessions:
+            if current_session is None or sess.id != current_session.id:
+                sess.revoked_at = now
+        self._db.commit()
+        self._db.refresh(user)
+        logger.info("Changed password for user_id=%s", user.id)
+        return user
 
     def update_user_status(
         self, user_id: uuid.UUID, req: UserStatusUpdateRequest

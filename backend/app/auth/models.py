@@ -29,6 +29,13 @@ class PasswordResetRequest(BaseModel):
     must_reset_password: bool = True
 
 
+class PasswordChangeRequest(BaseModel):
+    """Authenticated user password-change payload."""
+
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+
 class UserStatusUpdateRequest(BaseModel):
     """Administrator-only active/role update payload."""
 

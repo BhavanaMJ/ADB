@@ -13,9 +13,9 @@ def run_bootstrap() -> int:
     settings = get_settings()
     if not settings.auth_bootstrap_enabled:
         print(
-            "Bootstrap refused: set ADB_AUTH_BOOTSTRAP_ENABLED=true along with "
-            "ADB_AUTH_BOOTSTRAP_ADMIN_USERNAME, ADB_AUTH_BOOTSTRAP_ADMIN_EMAIL, and "
-            "ADB_AUTH_BOOTSTRAP_ADMIN_PASSWORD.",
+            "Bootstrap refused: set AUTH_BOOTSTRAP_ENABLED=true along with "
+            "AUTH_BOOTSTRAP_ADMIN_USERNAME, AUTH_BOOTSTRAP_ADMIN_EMAIL, and "
+            "AUTH_BOOTSTRAP_ADMIN_PASSWORD.",
             file=sys.stderr,
         )
         return 1

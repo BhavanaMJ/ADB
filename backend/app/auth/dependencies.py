@@ -49,12 +49,12 @@ REVIEW_OR_CONTRIBUTE_ROLES = frozenset(
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
-def get_current_user(
+def get_current_user_allow_password_reset(
     request: Request,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> User:
-    """Authenticate the caller from the HttpOnly session cookie."""
+    """Authenticate the caller from the HttpOnly session cookie (allows pending reset)."""
     raw_token = request.cookies.get(settings.auth_cookie_name) or ""
     svc = AuthService(db, settings)
     try:
@@ -69,12 +69,23 @@ def get_current_user(
     return user
 
 
-def require_csrf(
-    request: Request,
-    current_user: User = Depends(get_current_user),
-    settings: Settings = Depends(get_settings),
+def get_current_user(
+    current_user: User = Depends(get_current_user_allow_password_reset),
 ) -> User:
-    """Enforce Origin allowlist and double-submit + session-bound CSRF token on mutations."""
+    """Authenticate caller and block normal routes until forced password reset completes."""
+    if current_user.must_reset_password:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Password reset required before accessing this resource.",
+        )
+    return current_user
+
+
+def _enforce_csrf(
+    request: Request,
+    current_user: User,
+    settings: Settings,
+) -> User:
     if request.method in _SAFE_METHODS:
         return current_user
 
@@ -102,6 +113,24 @@ def require_csrf(
             detail="CSRF validation failed.",
         )
     return current_user
+
+
+def require_csrf_allow_password_reset(
+    request: Request,
+    current_user: User = Depends(get_current_user_allow_password_reset),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """Enforce Origin and CSRF token on mutations while allowing pending password reset."""
+    return _enforce_csrf(request, current_user, settings)
+
+
+def require_csrf(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """Enforce Origin allowlist and double-submit + session-bound CSRF token on mutations."""
+    return _enforce_csrf(request, current_user, settings)
 
 
 def require_authenticated_mutation(

@@ -7,9 +7,9 @@ from sqlalchemy.orm import Session
 
 from app.auth.dependencies import (
     OWNER_ROLES,
-    get_current_user,
+    get_current_user_allow_password_reset,
     require_admin,
-    require_csrf,
+    require_csrf_allow_password_reset,
     require_project_role,
 )
 from app.auth.exceptions import (
@@ -21,6 +21,7 @@ from app.auth.exceptions import (
 from app.auth.models import (
     AuthSessionResponse,
     LoginRequest,
+    PasswordChangeRequest,
     PasswordResetRequest,
     ProjectMembershipRequest,
     ProjectMembershipResponse,
@@ -121,7 +122,7 @@ def login(
 def logout(
     request: Request,
     response: Response,
-    _user: User = Depends(require_csrf),
+    _user: User = Depends(require_csrf_allow_password_reset),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> None:
@@ -139,12 +140,36 @@ def logout(
 )
 def get_me(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user_allow_password_reset),
     settings: Settings = Depends(get_settings),
 ) -> AuthSessionResponse:
     session: UserSession = request.state.auth_session
     csrf_cookie = request.cookies.get(settings.auth_csrf_cookie_name)
     return AuthService.to_session_response(current_user, session, csrf_token=csrf_cookie)
+
+
+@router.post(
+    "/auth/change-password",
+    response_model=AuthSessionResponse,
+    summary="Change the current user's password and clear must_reset_password",
+)
+def change_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    current_user: User = Depends(require_csrf_allow_password_reset),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> AuthSessionResponse:
+    session: UserSession = request.state.auth_session
+    svc = AuthService(db, settings)
+    try:
+        updated_user = svc.change_password(
+            current_user, payload, current_session=session
+        )
+    except AuthError as exc:
+        raise _handle_auth_error(exc) from exc
+    csrf_cookie = request.cookies.get(settings.auth_csrf_cookie_name)
+    return svc.to_session_response(updated_user, session, csrf_token=csrf_cookie)
 
 
 @router.get(

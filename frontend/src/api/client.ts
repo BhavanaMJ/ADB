@@ -497,6 +497,23 @@ export const apiClient = {
     return sess;
   },
 
+  async changePassword(
+    currentPassword: string,
+    newPassword: string
+  ): Promise<AuthSession> {
+    const sess = await request<AuthSession>("/api/v1/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    });
+    if (sess.csrf_token) {
+      memoryCsrfToken = sess.csrf_token;
+    }
+    return sess;
+  },
+
   listUsers(): Promise<AuthUser[]> {
     return request<AuthUser[]>("/api/v1/auth/users");
   },

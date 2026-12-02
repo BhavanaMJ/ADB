@@ -5,6 +5,7 @@ import { AdminAccessPanel } from "./components/AdminAccessPanel";
 import { AgentRegistryPanel } from "./components/AgentRegistryPanel";
 import { ArtifactExplorerPanel } from "./components/ArtifactExplorerPanel";
 import { AuthLoginScreen } from "./components/AuthLoginScreen";
+import { ForcePasswordChangeScreen } from "./components/ForcePasswordChangeScreen";
 import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
 import { CreateProjectForm } from "./components/CreateProjectForm";
 import { ExportDashboardPanel } from "./components/ExportDashboardPanel";
@@ -209,7 +210,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (authUser) {
+    if (authUser && !authUser.must_reset_password) {
       void loadInitialData();
     }
   }, [authUser, loadInitialData]);
@@ -381,6 +382,16 @@ export function App() {
       <AuthLoginScreen
         expiredMessage={sessionExpiredMsg}
         onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  if (authUser.must_reset_password) {
+    return (
+      <ForcePasswordChangeScreen
+        username={authUser.username}
+        onPasswordChanged={handleAuthenticated}
+        onLogout={() => void handleLogout()}
       />
     );
   }

@@ -29,14 +29,14 @@ No default credentials are shipped, and there is no unauthenticated admin regist
 
 ```bash
 cd backend
-ADB_AUTH_BOOTSTRAP_ENABLED=true \
-ADB_AUTH_BOOTSTRAP_ADMIN_USERNAME=admin \
-ADB_AUTH_BOOTSTRAP_ADMIN_EMAIL=admin@example.local \
-ADB_AUTH_BOOTSTRAP_ADMIN_PASSWORD='<strong-password>' \
+AUTH_BOOTSTRAP_ENABLED=true \
+AUTH_BOOTSTRAP_ADMIN_USERNAME=admin \
+AUTH_BOOTSTRAP_ADMIN_EMAIL=admin@example.local \
+AUTH_BOOTSTRAP_ADMIN_PASSWORD='<strong-password>' \
 .venv/bin/python -m app.auth.bootstrap
 ```
 
-Bootstrap refuses to run if `ADB_AUTH_BOOTSTRAP_ENABLED` is not `true` or if any `ADMIN` account already exists.
+Bootstrap refuses to run if `AUTH_BOOTSTRAP_ENABLED` is not `true` or if any `ADMIN` account already exists.
 
 ## 4. Phase 6 Governance Integration
 
