@@ -1,16 +1,16 @@
 # Implementation Roadmap
 
-## Phase 0 — Repository and Engineering Foundation (Current)
+## Phase 0 — Repository and Engineering Foundation (Completed)
 - Monorepo directory structure (`frontend/`, `backend/`, `dataset_templates/`, `prompts/`, `schemas/`, `projects/`, `docs/`, `scripts/`).
 - FastAPI backend skeleton with configuration, structured logging, health endpoint, `ruff`, `mypy`, and `pytest`.
 - React + TypeScript + Vite + Tailwind CSS frontend shell with ESLint and Vitest.
 - Architecture documentation and developer scripts.
 
-## Phase 1 — Database, Storage, and LLM Gateway
-- SQLite + SQLAlchemy models and Alembic migrations.
-- Local filesystem storage service under `projects/`.
-- Provider-agnostic LLM gateway supporting OpenRouter and Ollama via configuration.
-- Project creation and configuration API endpoints and UI views.
+## Phase 1 — Database, Storage, and LLM Gateway (Completed)
+- SQLite + SQLAlchemy 2.x models (`Project`, `DatasetSpecification`, `ModelConfiguration`) and Alembic migrations (`4a5b40d98594`).
+- Local filesystem storage service under `projects/` with path traversal protection and atomic writes.
+- Provider-independent LLM gateway supporting OpenRouter and Ollama with cost controls and explicit fallback.
+- Project management, specification versioning, storage, and LLM REST APIs connected to the React dashboard.
 
 ## Phase 2 — Agent Implementations and LangGraph Workflows
 - Implement the eight specialized agents (`planner`, `researcher`, `synthesizer`, `curator`, `validator`, `reviewer`, `benchmarker`, `exporter`).
@@ -25,3 +25,4 @@
 ## Phase 4 — Production Hardening & Cloud Readiness
 - Optional PostgreSQL and object-storage adapters.
 - Observability, rate limiting, and deployment packaging.
+

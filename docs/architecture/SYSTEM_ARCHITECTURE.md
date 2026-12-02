@@ -49,3 +49,4 @@ ADB (Autonomous Dataset Builder) is built as a **local-first**, modular, multi-a
 ## 4. Phase 0 Scope
 
 In Phase 0, only the repository skeleton, configuration, logging, FastAPI health endpoint, React/Vite shell, documentation, scripts, and baseline tests are implemented. No AI agents, LLM integrations, database schemas, or dataset generation logic are active yet.
+

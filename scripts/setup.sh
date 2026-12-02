@@ -28,3 +28,4 @@ cd "${ROOT_DIR}/frontend"
 npm install
 
 echo "==> Setup complete."
+

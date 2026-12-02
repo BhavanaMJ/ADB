@@ -21,3 +21,4 @@
 - Avoid adding unnecessary dependencies.
 - Document architectural decisions in `docs/architecture/` before implementing major subsystems.
 - Commit and push cleanly at the end of each verified phase.
+

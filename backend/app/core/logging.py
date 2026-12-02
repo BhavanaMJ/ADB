@@ -42,3 +42,4 @@ def configure_logging(level: str = "INFO", log_format: str = "json") -> None:
 def get_logger(name: str) -> logging.Logger:
     """Return a named logger."""
     return logging.getLogger(name)
+

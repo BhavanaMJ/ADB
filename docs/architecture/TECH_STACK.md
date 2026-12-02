@@ -18,3 +18,4 @@ All core technology decisions for ADB are fixed for consistency across phases:
 | Database & ORM | SQLite + SQLAlchemy | Local-first relational persistence | Phase 1+ |
 | Migrations | Alembic | Versioned database schema migrations | Phase 1+ |
 | Dataset Storage | Local filesystem (`projects/`) | Portable dataset artifacts | Phase 0 (dir) / Phase 1+ |
+

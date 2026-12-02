@@ -169,3 +169,4 @@ Proceed to **Phase 1 — Database, Storage, and LLM Gateway**:
 2. Implement the local filesystem storage adapter in `app/storage/` targeting `projects/`.
 3. Implement the provider-agnostic LLM gateway in `app/llm/` supporting OpenRouter and Ollama via environment/project configuration (no hardcoded model names).
 4. Add project CRUD endpoints and connect the React frontend UI.
+

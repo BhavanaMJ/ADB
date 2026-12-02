@@ -24,3 +24,4 @@ echo "==> [6/6] Frontend production build (tsc + vite build)..."
 npm run build
 
 echo "==> All verification checks passed."
+

@@ -1,10 +1,14 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Resolve repository/workspace root from backend/app/core/config.py -> ADB/
+DEFAULT_WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 
 
 class Settings(BaseSettings):
@@ -25,12 +29,50 @@ class Settings(BaseSettings):
     backend_host: str = Field(default="127.0.0.1")
     backend_port: int = Field(default=8000, ge=1, le=65535)
     cors_origins: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
-    projects_dir: str = Field(default="./projects")
+
+    # Workspace & Storage
+    adb_workspace_root: Path = Field(default=DEFAULT_WORKSPACE_ROOT)
+    projects_dir: str = Field(default="projects")
+
+    # Database
+    database_url: str = Field(default="")
+
+    # LLM Gateway & Cost Controls
+    paid_api_enabled: bool = Field(default=False)
+    openrouter_free_only: bool = Field(default=True)
+    monthly_api_budget: float = Field(default=0.0, ge=0.0)
+    project_api_budget: float = Field(default=0.0, ge=0.0)
+
+    openrouter_api_key: str = Field(default="")
+    openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1")
+    default_cloud_model: str = Field(default="")
+
+    ollama_base_url: str = Field(default="http://localhost:11434")
+    default_local_model: str = Field(default="")
+
+    llm_request_timeout: float = Field(default=30.0, gt=0.0)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
 
     @property
     def cors_origin_list(self) -> list[str]:
         """Return parsed list of allowed CORS origins."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def resolved_projects_dir(self) -> Path:
+        """Resolve projects storage directory relative to the configured ADB workspace."""
+        candidate = Path(self.projects_dir)
+        if candidate.is_absolute():
+            return candidate.resolve()
+        return (self.adb_workspace_root.resolve() / candidate).resolve()
+
+    @property
+    def resolved_database_url(self) -> str:
+        """Return configured database URL or default SQLite path inside projects/."""
+        if self.database_url:
+            return self.database_url
+        db_path = self.resolved_projects_dir / "adb.db"
+        return f"sqlite:///{db_path}"
 
 
 @lru_cache(maxsize=1)

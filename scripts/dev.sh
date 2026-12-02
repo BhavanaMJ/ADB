@@ -29,3 +29,4 @@ npm run dev &
 FRONTEND_PID=$!
 
 wait "${BACKEND_PID}" "${FRONTEND_PID}"
+
