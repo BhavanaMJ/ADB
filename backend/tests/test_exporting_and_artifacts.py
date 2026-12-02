@@ -1265,3 +1265,291 @@ def test_concurrent_export_version_reservation_and_recovery(tmp_path: Path) -> N
     assert (
         projects_dir / "conc-proj" / "workflows/wf-c4/07_packaging/v1/export_manifest.json"
     ).is_file()
+
+
+def test_reservation_lease_renewal_atomic_recovery_and_stale_cleanup(tmp_path: Path) -> None:
+    """Verify lease renewal, single-winner atomic recovery, and owner-verified cleanup."""
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("lease-proj")
+    reg = SchemaRegistry(Settings().resolved_schemas_dir)
+    schema = reg.load_schema("qa-pairs")
+    recs_a = _sample_records()
+    recs_b = [recs_a[0]]
+    svc = ExportService()
+
+    # 1. Long-running export renews its short TTL lease so challenger cannot hijack v1
+    entered_long = threading.Event()
+    release_long = threading.Event()
+    long_outcomes: list[str] = []
+
+    def _hold_past_ttl(_ver: int) -> None:
+        entered_long.set()
+        release_long.wait(timeout=3.0)
+
+    def _run_long() -> None:
+        res = svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="lease-proj",
+            workflow_id="wf-renew",
+            dataset_name="RenewDS",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=recs_a,  # type: ignore[arg-type]
+            include_review_package=False,
+            reservation_ttl_seconds=0.15,
+            after_reserve_hook=_hold_past_ttl,
+        )
+        long_outcomes.append(f"v{res.export_version}")
+
+    t_long = threading.Thread(target=_run_long)
+    t_long.start()
+    assert entered_long.wait(timeout=2.0)
+    time.sleep(0.30)  # Exceed original 0.15s TTL while background renewer keeps lease alive
+    with pytest.raises(ExportConflictError):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="lease-proj",
+            workflow_id="wf-renew",
+            dataset_name="RenewDS",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=recs_b,  # type: ignore[arg-type]
+            include_review_package=False,
+        )
+    release_long.set()
+    t_long.join(timeout=5.0)
+    assert long_outcomes == ["v1"]
+
+    # 2. Two recovery processes racing on one expired reservation -> exactly ONE wins
+    race_res_path = (
+        projects_dir / "lease-proj" / "workflows/wf-race/07_packaging/.v1.reservation"
+    )
+    race_res_path.parent.mkdir(parents=True, exist_ok=True)
+    race_res_path.write_text(
+        json.dumps(
+            {
+                "owner": "dead-owner",
+                "content_digest": "stale-digest",
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    race_barrier = threading.Barrier(2)
+    race_wins: list[str] = []
+    race_conflicts: list[str] = []
+
+    def _race_recover(tag: str) -> None:
+        race_barrier.wait(timeout=2.0)
+        try:
+            svc._reserve_target_version(
+                storage=storage,
+                project_slug="lease-proj",
+                packaging_root="workflows/wf-race/07_packaging",
+                requested_version=1,
+                content_digest=f"digest-{tag}",
+                reservation_ttl_seconds=10.0,
+            )
+            race_wins.append(tag)
+        except ExportConflictError:
+            race_conflicts.append(tag)
+
+    tr1 = threading.Thread(target=_race_recover, args=("r1",))
+    tr2 = threading.Thread(target=_race_recover, args=("r2",))
+    tr1.start()
+    tr2.start()
+    tr1.join(timeout=5.0)
+    tr2.join(timeout=5.0)
+    assert len(race_wins) == 1
+    assert len(race_conflicts) == 1
+
+    # 3. Stale owner failing cannot delete a newer owner's reservation or directory
+    stale_res_rel = "workflows/wf-stale/07_packaging/.v1.reservation"
+
+    def _expire_and_takeover() -> None:
+        res_file = projects_dir / "lease-proj" / stale_res_rel
+        data = json.loads(res_file.read_text(encoding="utf-8"))
+        data["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        res_file.write_text(json.dumps(data), encoding="utf-8")
+        # New owner recovers & completes v1
+        new_res = svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="lease-proj",
+            workflow_id="wf-stale",
+            dataset_name="StaleDS",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=recs_b,  # type: ignore[arg-type]
+            include_review_package=False,
+        )
+        assert new_res.export_version == 1
+
+    def _raise_in_hook(_ver: int) -> None:
+        raise RuntimeError("simulated export failure")
+
+    with pytest.raises(RuntimeError, match="simulated export failure"):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="lease-proj",
+            workflow_id="wf-stale",
+            dataset_name="StaleDS",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=recs_a,  # type: ignore[arg-type]
+            include_review_package=False,
+            after_reserve_hook=_raise_in_hook,
+            before_cleanup_hook=_expire_and_takeover,
+        )
+    # New owner's completed v1 manifest must still exist untouched
+    assert (
+        projects_dir / "lease-proj" / "workflows/wf-stale/07_packaging/v1/export_manifest.json"
+    ).is_file()
+
+    # 4. Non-LocalStorage backend fails closed
+    non_local = StorageService(MagicMock())
+    with pytest.raises(ExportEngineError, match="LocalStorage"):
+        svc.export_dataset(
+            storage=non_local,
+            project_id="p1",
+            project_slug="lease-proj",
+            workflow_id="wf-nonlocal",
+            dataset_name="NL",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=recs_a,  # type: ignore[arg-type]
+            include_review_package=False,
+        )
+
+
+def test_idempotent_late_review_package_generation_and_integrity(tmp_path: Path) -> None:
+    """Exporting without review ZIP then later with include_review_package=True reuses v1."""
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("late-rev")
+    reg = SchemaRegistry(Settings().resolved_schemas_dir)
+    schema = reg.load_schema("qa-pairs")
+    records = _sample_records()
+    wf_id = "wf-late"
+    _seed_mandatory_reports(
+        storage=storage,
+        project_slug="late-rev",
+        workflow_id=wf_id,
+        schema_reg=reg,
+        records=records,
+    )
+    svc = ExportService()
+
+    # 1. First export with include_review_package=False
+    r1 = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="late-rev",
+        workflow_id=wf_id,
+        dataset_name="LateRevDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=records,  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    assert r1.export_version == 1
+    assert r1.review_package_path is None
+    assert r1.review_package_checksum is None
+
+    # 2. Identical request with include_review_package=True reuses v1 and generates ZIP
+    r2 = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="late-rev",
+        workflow_id=wf_id,
+        dataset_name="LateRevDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=records,  # type: ignore[arg-type]
+        include_review_package=True,
+    )
+    assert r2.export_version == 1
+    assert r2.review_package_path == (
+        f"workflows/{wf_id}/07_packaging/v1/08_chatgpt_review/chatgpt_review_package.zip"
+    )
+    assert r2.review_package_checksum is not None
+    assert r2.commercial_ready is False
+    assert r2.release_ready is False
+
+    # 3. Repeating the request verifies existing ZIP idempotently
+    r3 = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="late-rev",
+        workflow_id=wf_id,
+        dataset_name="LateRevDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=records,  # type: ignore[arg-type]
+        include_review_package=True,
+    )
+    assert r3.export_version == 1
+    assert r3.review_package_checksum == r2.review_package_checksum
+
+    # 4. Tampered existing ZIP is detected rather than silently overwritten
+    zip_disk = projects_dir / "late-rev" / str(r2.review_package_path)
+    zip_disk.write_bytes(b"not-a-valid-zip")
+    with pytest.raises(ReviewPackageError):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="late-rev",
+            workflow_id=wf_id,
+            dataset_name="LateRevDS",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=records,  # type: ignore[arg-type]
+            include_review_package=True,
+        )
+
+    # 5. Missing mandatory reports fail closed on late generation
+    wf_missing = "wf-late-missing"
+    r_no_rep = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="late-rev",
+        workflow_id=wf_missing,
+        dataset_name="LateMissingDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=records,  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    assert r_no_rep.export_version == 1
+    with pytest.raises(ReviewPackageError, match="Missing mandatory report"):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="late-rev",
+            workflow_id=wf_missing,
+            dataset_name="LateMissingDS",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=records,  # type: ignore[arg-type]
+            include_review_package=True,
+            require_mandatory_reports_for_review=True,
+        )
+    assert not (
+        projects_dir
+        / "late-rev"
+        / f"workflows/{wf_missing}/07_packaging/v1/08_chatgpt_review/chatgpt_review_package.zip"
+    ).exists()

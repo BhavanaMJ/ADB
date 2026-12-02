@@ -328,8 +328,33 @@ class ReviewPackageGenerator:
 
         # 10. Reopen & verify ZIP integrity
         stored_zip = storage.read_file(project_slug, pkg_rel)
+        actual_zip_sha = self._verify_zip_bytes(
+            stored_zip=stored_zip,
+            expected_zip_sha=meta.sha256,
+            expected_jsonl_bytes=jsonl_bytes,
+        )
+
+        return ReviewPackageManifest(
+            workflow_id=workflow_id,
+            export_version=export_version,
+            dataset_name=dataset_name,
+            created_at=created_at,
+            package_path=pkg_rel,
+            package_sha256=actual_zip_sha,
+            package_size_bytes=len(stored_zip),
+            files=file_manifest,
+        )
+
+    @staticmethod
+    def _verify_zip_bytes(
+        *,
+        stored_zip: bytes,
+        expected_zip_sha: str | None = None,
+        expected_jsonl_bytes: bytes | None = None,
+    ) -> str:
+        """Verify mandatory members, member SHA-256s, dataset content, and outer ZIP SHA-256."""
         actual_zip_sha = _sha256_bytes(stored_zip)
-        if actual_zip_sha != meta.sha256:
+        if expected_zip_sha is not None and actual_zip_sha != expected_zip_sha:
             raise ReviewPackageError("Review package ZIP SHA-256 verification failed.")
 
         expected_mandatory = {
@@ -347,35 +372,58 @@ class ReviewPackageGenerator:
             "REVIEW_INSTRUCTIONS.md",
             "package_manifest.json",
         }
-        with zipfile.ZipFile(io.BytesIO(stored_zip), "r") as zf:
-            names = set(zf.namelist())
-            missing_members = expected_mandatory - names
-            if missing_members:
-                raise ReviewPackageError(
-                    f"Review package ZIP missing mandatory members: {sorted(missing_members)}"
-                )
-            for name in names:
-                _validate_member_name(name)
-            parsed_manifest = json.loads(zf.read("package_manifest.json").decode("utf-8"))
-            for item in parsed_manifest["files"]:
-                member_bytes = zf.read(item["path"])
-                if _sha256_bytes(member_bytes) != item["sha256"]:
+        try:
+            with zipfile.ZipFile(io.BytesIO(stored_zip), "r") as zf:
+                names = set(zf.namelist())
+                missing_members = expected_mandatory - names
+                if missing_members:
                     raise ReviewPackageError(
-                        f"Checksum mismatch for member {item['path']!r} inside review ZIP"
+                        f"Review package ZIP missing mandatory members: {sorted(missing_members)}"
                     )
-            if zf.read("dataset.jsonl") != jsonl_bytes:
-                raise ReviewPackageError("Review ZIP dataset.jsonl does not match export records")
+                for name in names:
+                    _validate_member_name(name)
+                parsed_manifest = json.loads(zf.read("package_manifest.json").decode("utf-8"))
+                for item in parsed_manifest["files"]:
+                    member_bytes = zf.read(item["path"])
+                    if _sha256_bytes(member_bytes) != item["sha256"]:
+                        raise ReviewPackageError(
+                            f"Checksum mismatch for member {item['path']!r} inside review ZIP"
+                        )
+                if (
+                    expected_jsonl_bytes is not None
+                    and zf.read("dataset.jsonl") != expected_jsonl_bytes
+                ):
+                    raise ReviewPackageError(
+                        "Review ZIP dataset.jsonl does not match export records"
+                    )
+        except zipfile.BadZipFile as exc:
+            raise ReviewPackageError(f"Corrupted review package ZIP: {exc}") from exc
+        return actual_zip_sha
 
-        return ReviewPackageManifest(
-            workflow_id=workflow_id,
-            export_version=export_version,
-            dataset_name=dataset_name,
-            created_at=created_at,
-            package_path=pkg_rel,
-            package_sha256=actual_zip_sha,
-            package_size_bytes=len(stored_zip),
-            files=file_manifest,
+    def verify_existing_package(
+        self,
+        *,
+        storage: StorageService,
+        project_slug: str,
+        workflow_id: str,
+        export_version: int,
+        records: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        """Reopen an existing versioned review ZIP, verify all members & return (path, sha256)."""
+        pkg_rel = self.scoped_path(
+            workflow_id, self.PACKAGE_NAME, export_version=export_version
         )
+        stored_zip = storage.read_file(project_slug, pkg_rel)
+        expected_jsonl = (
+            "\n".join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in records) + "\n"
+            if records
+            else ""
+        ).encode("utf-8")
+        sha = self._verify_zip_bytes(
+            stored_zip=stored_zip,
+            expected_jsonl_bytes=expected_jsonl,
+        )
+        return pkg_rel, sha
 
     def _load_history(
         self, storage: StorageService, project_slug: str, history_rel: str

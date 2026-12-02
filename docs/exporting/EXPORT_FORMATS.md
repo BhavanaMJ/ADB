@@ -13,6 +13,6 @@
 ## Export Specification Digest, Reservations & Immutability
 
 - **Full Specification Digest:** Computed over records, full schema definition/version, dataset name/type/version/description, formats, split names/records, validation/dedup/benchmark/split/provenance summaries, configured sources, and `exporter_version` (excluding volatile timestamps).
-- **Concurrency-Safe Version Reservation:** Uses atomic exclusive filesystem reservation (`.v{N}.reservation` via `O_CREAT | O_EXCL`) so concurrent differing exports claim distinct versions, identical concurrent retries converge on the same completed version, pinned differing versions raise `ExportConflictError`, and abandoned expired reservations are safely recovered without touching completed exports or active reservations.
+- **Concurrency-Safe Version Reservation:** Uses an atomic per-version lock (`.v{N}.lease.lock` via `O_CREAT | O_EXCL`) and owner-token reservation (`.v{N}.reservation`) with background lease renewal (`_ReservationRenewer`), single-winner atomic recovery of expired reservations, owner-verified cleanup/release, and fail-closed `ExportEngineError` on non-`LocalStorage` backends. Completed exports (`export_manifest.json`) are immutable and never touched during recovery.
 - Records project/workflow IDs, `export_version`, schema ID/version, export formats, relative file paths, sizes, SHA-256 checksums, record/split counts, `encoding_metadata`, report references, `commercial_ready=false`, and `release_ready=false`.
 

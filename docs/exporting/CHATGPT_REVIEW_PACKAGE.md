@@ -9,6 +9,7 @@
 Includes `dataset.jsonl`, `schema.json`, `README.md`, `validation_report.json`, `deduplication_report.json`, `benchmark_report.json`, `export_manifest.json`, `provenance_and_licensing.json`, `deduplication_audit.json`, `duplicate_records.jsonl`, sanitized `workflow_metadata.json`, `CHATGPT_REVIEW_RESULT.schema.json` (inside the ZIP), `REVIEW_INSTRUCTIONS.md`, and `package_manifest.json` (with per-file SHA-256 hashes).
 
 - **Fail-closed:** Missing mandatory reports (`validation_report.json`, `deduplication_report.json`, `benchmark_report.json`, `deduplication_audit.json`, `export_manifest.json`) raise `ReviewPackageError`.
+- **Late / Idempotent Package Generation:** If an export was first created with `include_review_package=False` and later requested with `include_review_package=True` for the same specification, `ExportService` preserves the existing export version `v{N}` and generates/verifies `v{N}/08_chatgpt_review/chatgpt_review_package.zip` without creating a new dataset version. If the ZIP already exists, it is reopened and verified (`verify_existing_package`) rather than silently overwritten.
 - **ZIP verification:** Every generated ZIP is reopened to verify mandatory members, per-member SHA-256s, dataset content, absence of secrets/DB files, and outer ZIP SHA-256.
 - **Hardened extraction (`safe_extract_zip`):** Rejects `..`/backslash/absolute paths, forbidden `.env`/`.db`/`.sqlite`/secret names, duplicate member paths, symlink entries, oversized members/totals, and overwriting existing files.
 

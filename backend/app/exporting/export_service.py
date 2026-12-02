@@ -3,6 +3,7 @@
 import hashlib
 import json
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -10,9 +11,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.exporting._immutable import (
+    atomic_version_lock,
     remove_workspace_file,
     save_immutable_bytes,
-    try_create_exclusive,
+    write_bytes_atomic,
 )
 from app.exporting.dataset_card_generator import DatasetCardGenerator
 from app.exporting.exceptions import ExportConflictError, ExportEngineError
@@ -74,6 +76,63 @@ def _export_spec_digest(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+class _ReservationRenewer:
+    """Background lease renewer keeping an active export reservation from expiring."""
+
+    def __init__(
+        self,
+        *,
+        storage: StorageService,
+        project_slug: str,
+        res_rel: str,
+        lock_rel: str,
+        owner_token: str,
+        ttl_seconds: float,
+    ) -> None:
+        self._storage = storage
+        self._project_slug = project_slug
+        self._res_rel = res_rel
+        self._lock_rel = lock_rel
+        self._owner = owner_token
+        self._ttl = ttl_seconds
+        self._interval = max(0.02, ttl_seconds / 3.0)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                with atomic_version_lock(
+                    storage=self._storage,
+                    project_slug=self._project_slug,
+                    lock_rel_path=self._lock_rel,
+                ):
+                    raw = self._storage.read_file(self._project_slug, self._res_rel).decode(
+                        "utf-8"
+                    )
+                    data = json.loads(raw)
+                    if data.get("owner") != self._owner:
+                        return
+                    now = datetime.now(timezone.utc)
+                    data["expires_at"] = (now + timedelta(seconds=self._ttl)).isoformat()
+                    data["heartbeat_at"] = now.isoformat()
+                    write_bytes_atomic(
+                        storage=self._storage,
+                        project_slug=self._project_slug,
+                        relative_path=self._res_rel,
+                        data=json.dumps(data).encode("utf-8"),
+                    )
+            except Exception:
+                return
+
+
 class ExportService:
     """Generates immutable, versioned, concurrency-safe, workflow-scoped exports."""
 
@@ -112,7 +171,7 @@ class ExportService:
         manifest_rel = f"{version_dir}/export_manifest.json"
         try:
             storage.read_file(project_slug, manifest_rel)
-            return  # Completed export exists; never delete it.
+            return
         except FileNotFoundStorageError:
             pass
         backend = getattr(storage, "_backend", None)
@@ -134,108 +193,225 @@ class ExportService:
         content_digest: str,
         reservation_ttl_seconds: float = 30.0,
         wait_timeout_seconds: float = 5.0,
-    ) -> tuple[int, ExportManifest | None, str | None]:
+    ) -> tuple[int, ExportManifest | None, str | None, str | None, str]:
         """Atomically reserve an export version or return an existing identical manifest."""
+        if not isinstance(getattr(storage, "_backend", None), LocalStorage):
+            raise ExportEngineError(
+                "Concurrency-safe export reservation requires LocalStorage atomic primitives."
+            )
+
         owner = str(uuid.uuid4())
         version = requested_version if requested_version is not None else 1
 
         while True:
             version_dir = f"{packaging_root}/v{version}"
             manifest_rel = f"{version_dir}/export_manifest.json"
-            existing = self._read_manifest_if_exists(storage, project_slug, manifest_rel)
-            if existing is not None:
-                if existing.encoding_metadata.get("content_digest") == content_digest:
-                    return version, existing, None
-                if requested_version is not None:
-                    raise ExportConflictError(
-                        f"Immutable export v{requested_version} already exists with "
-                        "different specification."
-                    )
-                version += 1
-                continue
-
             res_rel = f"{packaging_root}/.v{version}.reservation"
-            now = datetime.now(timezone.utc)
-            res_payload = json.dumps(
-                {
-                    "owner": owner,
-                    "content_digest": content_digest,
-                    "created_at": now.isoformat(),
-                    "expires_at": (
-                        now + timedelta(seconds=reservation_ttl_seconds)
-                    ).isoformat(),
-                }
-            ).encode("utf-8")
+            lock_rel = f"{packaging_root}/.v{version}.lease.lock"
 
-            if try_create_exclusive(
-                storage=storage,
-                project_slug=project_slug,
-                relative_path=res_rel,
-                data=res_payload,
+            action: str = "retry"
+            existing_manifest: ExportManifest | None = None
+            active_digest: str | None = None
+
+            with atomic_version_lock(
+                storage=storage, project_slug=project_slug, lock_rel_path=lock_rel
             ):
-                # Re-check manifest in case another worker completed right before our lock
-                existing_after = self._read_manifest_if_exists(
-                    storage, project_slug, manifest_rel
-                )
-                if existing_after is not None:
-                    remove_workspace_file(
-                        storage=storage, project_slug=project_slug, relative_path=res_rel
-                    )
-                    if existing_after.encoding_metadata.get("content_digest") == content_digest:
-                        return version, existing_after, None
+                existing = self._read_manifest_if_exists(storage, project_slug, manifest_rel)
+                if existing is not None:
+                    if existing.encoding_metadata.get("content_digest") == content_digest:
+                        return version, existing, None, lock_rel, owner
                     if requested_version is not None:
                         raise ExportConflictError(
                             f"Immutable export v{requested_version} already exists with "
                             "different specification."
                         )
-                    version += 1
-                    continue
-                return version, None, res_rel
+                    action = "advance"
+                else:
+                    res_data: dict[str, Any] | None = None
+                    try:
+                        res_raw = storage.read_file(project_slug, res_rel).decode("utf-8")
+                        res_data = json.loads(res_raw)
+                    except FileNotFoundStorageError:
+                        res_data = None
+                    except Exception:
+                        res_data = {"owner": "corrupt", "expires_at": "1970-01-01T00:00:00+00:00"}
 
-            # Reservation file exists: inspect whether active or abandoned
-            try:
-                res_raw = storage.read_file(project_slug, res_rel).decode("utf-8")
-                res_data = json.loads(res_raw)
-                res_digest = res_data.get("content_digest")
-                expires_at = datetime.fromisoformat(str(res_data["expires_at"]))
-                is_expired = expires_at <= datetime.now(timezone.utc)
-            except FileNotFoundStorageError:
+                    is_expired = False
+                    if res_data is not None:
+                        try:
+                            expires_at = datetime.fromisoformat(str(res_data["expires_at"]))
+                            is_expired = expires_at <= datetime.now(timezone.utc)
+                        except Exception:
+                            is_expired = True
+
+                    if res_data is None or is_expired:
+                        if is_expired:
+                            # Atomic ownership transition: only the lock holder cleans & takes over
+                            self._cleanup_incomplete_version_dir(
+                                storage, project_slug, version_dir
+                            )
+                        now = datetime.now(timezone.utc)
+                        new_res = {
+                            "owner": owner,
+                            "content_digest": content_digest,
+                            "created_at": now.isoformat(),
+                            "expires_at": (
+                                now + timedelta(seconds=reservation_ttl_seconds)
+                            ).isoformat(),
+                        }
+                        write_bytes_atomic(
+                            storage=storage,
+                            project_slug=project_slug,
+                            relative_path=res_rel,
+                            data=json.dumps(new_res).encode("utf-8"),
+                        )
+                        return version, None, res_rel, lock_rel, owner
+
+                    active_digest = res_data.get("content_digest")
+                    if active_digest == content_digest:
+                        action = "wait"
+                    elif requested_version is not None:
+                        raise ExportConflictError(
+                            f"Immutable export v{requested_version} is actively reserved by a "
+                            "conflicting export."
+                        )
+                    else:
+                        action = "advance"
+
+            if action == "advance":
+                version += 1
                 continue
-            except Exception:
-                is_expired = False
-                res_digest = None
 
-            if is_expired:
-                # Recover abandoned reservation ONLY if not completed
-                self._cleanup_incomplete_version_dir(storage, project_slug, version_dir)
-                remove_workspace_file(
-                    storage=storage, project_slug=project_slug, relative_path=res_rel
-                )
-                continue
-
-            if res_digest == content_digest:
-                # Identical concurrent request: wait for the active owner to finish
+            if action == "wait":
                 deadline = time.monotonic() + wait_timeout_seconds
                 while time.monotonic() < deadline:
-                    done_manifest = self._read_manifest_if_exists(
+                    existing_manifest = self._read_manifest_if_exists(
                         storage, project_slug, manifest_rel
                     )
-                    if done_manifest is not None:
-                        return version, done_manifest, None
+                    if existing_manifest is not None:
+                        return version, existing_manifest, None, lock_rel, owner
                     try:
                         storage.read_file(project_slug, res_rel)
                     except FileNotFoundStorageError:
                         break
                     time.sleep(0.02)
-                # Active owner failed or released reservation; retry loop
-                continue
 
-            # Different content digest is actively reserving this version
-            if requested_version is not None:
-                raise ExportConflictError(
-                    f"Immutable export v{requested_version} is reserved by a conflicting export."
+    def _handle_existing_export(
+        self,
+        *,
+        storage: StorageService,
+        project_slug: str,
+        workflow_id: str,
+        target_version: int,
+        existing_manifest: ExportManifest,
+        schema: DatasetSchemaDefinition,
+        records: list[dict[str, Any]],
+        dataset_name: str,
+        dataset_type: str,
+        dataset_version: int,
+        description: str,
+        validation_summary: dict[str, Any] | None,
+        deduplication_summary: dict[str, Any] | None,
+        benchmark_summary: dict[str, Any] | None,
+        split_summary: dict[str, Any] | None,
+        configured_sources: list[str] | None,
+        include_review_package: bool,
+        require_mandatory_reports_for_review: bool,
+        max_review_package_size_bytes: int,
+    ) -> ExportResult:
+        """Return existing export idempotently, generating/verifying review ZIP if requested."""
+        version_dir = f"{workflow_artifact_prefix(workflow_id)}07_packaging/v{target_version}"
+        manifest_rel = f"{version_dir}/export_manifest.json"
+        pkg_rel = self._review.scoped_path(
+            workflow_id, self._review.PACKAGE_NAME, export_version=target_version
+        )
+
+        review_pkg_path: str | None = None
+        review_pkg_checksum: str | None = None
+
+        try:
+            storage.read_file(project_slug, pkg_rel)
+            pkg_exists = True
+        except FileNotFoundStorageError:
+            pkg_exists = False
+
+        if pkg_exists:
+            verified_path, verified_sha = self._review.verify_existing_package(
+                storage=storage,
+                project_slug=project_slug,
+                workflow_id=workflow_id,
+                export_version=target_version,
+                records=records,
+            )
+            review_pkg_path = verified_path
+            review_pkg_checksum = verified_sha
+        elif include_review_package:
+            try:
+                card_markdown = storage.read_file(
+                    project_slug, existing_manifest.dataset_card_ref
+                ).decode("utf-8")
+            except FileNotFoundStorageError:
+                card_markdown = self._cards.render(
+                    dataset_name=dataset_name,
+                    description=description,
+                    dataset_type=dataset_type,
+                    dataset_version=dataset_version,
+                    schema=schema,
+                    records=records,
+                    validation_summary=validation_summary,
+                    deduplication_summary=deduplication_summary,
+                    benchmark_summary=benchmark_summary,
+                    split_summary=split_summary,
+                    configured_sources=configured_sources,
                 )
-            version += 1
+
+            pkg_created_paths: list[str] = []
+            try:
+                pkg_manifest = self._review.generate(
+                    storage=storage,
+                    project_slug=project_slug,
+                    workflow_id=workflow_id,
+                    dataset_name=dataset_name,
+                    schema=schema,
+                    records=records,
+                    dataset_card_markdown=card_markdown,
+                    export_manifest_payload=existing_manifest.model_dump(mode="json"),
+                    workflow_metadata={
+                        "project_id": existing_manifest.project_id,
+                        "workflow_id": workflow_id,
+                        "dataset_name": dataset_name,
+                        "dataset_type": dataset_type,
+                        "export_version": target_version,
+                        "schema_id": schema.schema_id,
+                        "schema_version": schema.version,
+                        "record_count": len(records),
+                    },
+                    export_version=target_version,
+                    export_manifest_path=manifest_rel,
+                    require_mandatory_reports=require_mandatory_reports_for_review,
+                    max_size_bytes=max_review_package_size_bytes,
+                    created_paths=pkg_created_paths,
+                )
+                review_pkg_path = pkg_manifest.package_path
+                review_pkg_checksum = pkg_manifest.package_sha256
+            except Exception:
+                for rel in reversed(pkg_created_paths):
+                    remove_workspace_file(
+                        storage=storage, project_slug=project_slug, relative_path=rel
+                    )
+                raise
+
+        return ExportResult(
+            export_version=target_version,
+            manifest_path=manifest_rel,
+            dataset_card_path=existing_manifest.dataset_card_ref,
+            review_package_path=review_pkg_path,
+            review_package_checksum=review_pkg_checksum,
+            files=existing_manifest.files,
+            commercial_ready=False,
+            release_ready=False,
+            manifest=existing_manifest,
+        )
 
     def export_dataset(
         self,
@@ -266,8 +442,9 @@ class ExportService:
         reservation_ttl_seconds: float = 30.0,
         wait_timeout_seconds: float = 5.0,
         after_reserve_hook: Callable[[int], None] | None = None,
+        before_cleanup_hook: Callable[[], None] | None = None,
     ) -> ExportResult:
-        """Export requested formats immutably with atomic version reservation and rollback."""
+        """Export requested formats immutably with lease renewal and owner-verified cleanup."""
         requested_formats = formats or [
             ExportFormat.JSONL,
             ExportFormat.PARQUET,
@@ -293,46 +470,61 @@ class ExportService:
             exporter_version=self.EXPORTER_VERSION,
         )
 
-        target_version, existing_manifest, reservation_rel = self._reserve_target_version(
-            storage=storage,
-            project_slug=project_slug,
-            packaging_root=packaging_root,
-            requested_version=export_version,
-            content_digest=content_digest,
-            reservation_ttl_seconds=reservation_ttl_seconds,
-            wait_timeout_seconds=wait_timeout_seconds,
+        target_version, existing_manifest, reservation_rel, lock_rel, owner_token = (
+            self._reserve_target_version(
+                storage=storage,
+                project_slug=project_slug,
+                packaging_root=packaging_root,
+                requested_version=export_version,
+                content_digest=content_digest,
+                reservation_ttl_seconds=reservation_ttl_seconds,
+                wait_timeout_seconds=wait_timeout_seconds,
+            )
         )
         version_dir = f"{packaging_root}/v{target_version}"
 
         if existing_manifest is not None:
-            pkg_rel = self._review.scoped_path(
-                workflow_id, self._review.PACKAGE_NAME, export_version=target_version
-            )
-            pkg_checksum: str | None = None
-            try:
-                pkg_bytes = storage.read_file(project_slug, pkg_rel)
-                pkg_checksum = hashlib.sha256(pkg_bytes).hexdigest()
-            except FileNotFoundStorageError:
-                pkg_rel = None  # type: ignore[assignment]
-            return ExportResult(
-                export_version=target_version,
-                manifest_path=f"{version_dir}/export_manifest.json",
-                dataset_card_path=existing_manifest.dataset_card_ref,
-                review_package_path=pkg_rel if pkg_checksum else None,
-                review_package_checksum=pkg_checksum,
-                files=existing_manifest.files,
-                commercial_ready=False,
-                release_ready=False,
-                manifest=existing_manifest,
+            return self._handle_existing_export(
+                storage=storage,
+                project_slug=project_slug,
+                workflow_id=workflow_id,
+                target_version=target_version,
+                existing_manifest=existing_manifest,
+                schema=schema,
+                records=records,
+                dataset_name=dataset_name,
+                dataset_type=dataset_type,
+                dataset_version=dataset_version,
+                description=description,
+                validation_summary=validation_summary,
+                deduplication_summary=deduplication_summary,
+                benchmark_summary=benchmark_summary,
+                split_summary=split_summary,
+                configured_sources=configured_sources,
+                include_review_package=include_review_package,
+                require_mandatory_reports_for_review=require_mandatory_reports_for_review,
+                max_review_package_size_bytes=max_review_package_size_bytes,
             )
 
-        if after_reserve_hook is not None:
-            after_reserve_hook(target_version)
+        assert reservation_rel is not None
+        assert lock_rel is not None
+        renewer = _ReservationRenewer(
+            storage=storage,
+            project_slug=project_slug,
+            res_rel=reservation_rel,
+            lock_rel=lock_rel,
+            owner_token=owner_token,
+            ttl_seconds=reservation_ttl_seconds,
+        )
+        renewer.start()
 
         exported_files: list[ExportedFileInfo] = []
         created_paths: list[str] = []
 
         try:
+            if after_reserve_hook is not None:
+                after_reserve_hook(target_version)
+
             card_markdown = self._cards.render(
                 dataset_name=dataset_name,
                 description=description,
@@ -501,24 +693,85 @@ class ExportService:
                 manifest=manifest,
             )
         except Exception:
-            self._cleanup_partial_files(storage, project_slug, created_paths)
+            renewer.stop()
+            if before_cleanup_hook is not None:
+                before_cleanup_hook()
+            self._cleanup_and_release_if_owned(
+                storage=storage,
+                project_slug=project_slug,
+                res_rel=reservation_rel,
+                lock_rel=lock_rel,
+                owner_token=owner_token,
+                created_paths=created_paths,
+            )
             raise
         finally:
-            if reservation_rel is not None:
-                remove_workspace_file(
-                    storage=storage,
-                    project_slug=project_slug,
-                    relative_path=reservation_rel,
-                )
+            renewer.stop()
+            self._release_if_owned(
+                storage=storage,
+                project_slug=project_slug,
+                res_rel=reservation_rel,
+                lock_rel=lock_rel,
+                owner_token=owner_token,
+            )
 
     @staticmethod
-    def _cleanup_partial_files(
+    def _is_reservation_owner(
+        storage: StorageService, project_slug: str, res_rel: str, owner_token: str
+    ) -> bool:
+        try:
+            raw = storage.read_file(project_slug, res_rel).decode("utf-8")
+            data = json.loads(raw)
+            return bool(data.get("owner") == owner_token)
+        except Exception:
+            return False
+
+    @classmethod
+    def _cleanup_and_release_if_owned(
+        cls,
+        *,
         storage: StorageService,
         project_slug: str,
-        rel_paths: list[str],
+        res_rel: str,
+        lock_rel: str,
+        owner_token: str,
+        created_paths: list[str],
     ) -> None:
-        """Delete ONLY files newly created during the failed operation."""
-        for rel in reversed(rel_paths):
-            remove_workspace_file(
-                storage=storage, project_slug=project_slug, relative_path=rel
-            )
+        """Delete created_paths and reservation ONLY if owner_token still owns the reservation."""
+        try:
+            with atomic_version_lock(
+                storage=storage, project_slug=project_slug, lock_rel_path=lock_rel
+            ):
+                if not cls._is_reservation_owner(storage, project_slug, res_rel, owner_token):
+                    return
+                for rel in reversed(created_paths):
+                    remove_workspace_file(
+                        storage=storage, project_slug=project_slug, relative_path=rel
+                    )
+                remove_workspace_file(
+                    storage=storage, project_slug=project_slug, relative_path=res_rel
+                )
+        except Exception:
+            return
+
+    @classmethod
+    def _release_if_owned(
+        cls,
+        *,
+        storage: StorageService,
+        project_slug: str,
+        res_rel: str,
+        lock_rel: str,
+        owner_token: str,
+    ) -> None:
+        """Release reservation file ONLY if owner_token still owns it."""
+        try:
+            with atomic_version_lock(
+                storage=storage, project_slug=project_slug, lock_rel_path=lock_rel
+            ):
+                if cls._is_reservation_owner(storage, project_slug, res_rel, owner_token):
+                    remove_workspace_file(
+                        storage=storage, project_slug=project_slug, relative_path=res_rel
+                    )
+        except Exception:
+            return
