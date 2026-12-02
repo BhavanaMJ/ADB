@@ -272,6 +272,15 @@ export function App() {
     await handleRefreshWorkflow(workflowRunId);
   }
 
+  async function handleSelectExportVersion(version: number) {
+    if (!activeWorkflowDetail) return;
+    const exportsData = await apiClient.getWorkflowExports(
+      activeWorkflowDetail.id,
+      version
+    );
+    setWorkflowExports(exportsData);
+  }
+
   async function handleCancelWorkflow(workflowRunId: string) {
     await apiClient.cancelWorkflow(workflowRunId);
     await handleRefreshWorkflow(workflowRunId);
@@ -377,6 +386,7 @@ export function App() {
                 <ReviewStatusPanel
                   exportsData={workflowExports}
                   workflowRunId={activeWorkflowDetail?.id ?? null}
+                  onSelectExportVersion={handleSelectExportVersion}
                   onImportReviewResult={handleImportReviewResult}
                   onAcceptReviewResult={handleAcceptReviewResult}
                 />

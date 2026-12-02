@@ -178,9 +178,14 @@ export const apiClient = {
     );
   },
 
-  getWorkflowExports(workflowRunId: string): Promise<WorkflowExportsResponse> {
+  getWorkflowExports(
+    workflowRunId: string,
+    exportVersion?: number
+  ): Promise<WorkflowExportsResponse> {
+    const query =
+      exportVersion !== undefined ? `?export_version=${exportVersion}` : "";
     return request<WorkflowExportsResponse>(
-      `/api/v1/workflows/${workflowRunId}/exports`
+      `/api/v1/workflows/${workflowRunId}/exports${query}`
     );
   },
 

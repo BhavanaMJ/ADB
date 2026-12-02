@@ -16,6 +16,7 @@ from app.agents.base import (
 )
 from app.core.config import get_settings
 from app.exporting import ExportEngineError, ExportFormat, ExportService
+from app.storage import workflow_artifact_prefix
 
 
 class ExporterInput(BaseModel):
@@ -199,10 +200,12 @@ class ExporterAgent(BaseAgent[ExporterOutput]):
             )
 
         # Lightweight handoff manifest fallback when invoked without full records
-        manifest_rel = "07_packaging/export_handoff_manifest.json"
+        prefix = workflow_artifact_prefix(data.workflow_id)
+        manifest_rel = f"{prefix}07_packaging/export_handoff_manifest.json"
         if context.storage_service is not None:
             manifest_payload = {
                 "project_slug": data.project_slug,
+                "workflow_id": data.workflow_id,
                 "dataset_name": data.dataset_name,
                 "schema_id": data.schema_id,
                 "schema_version": data.schema_version,

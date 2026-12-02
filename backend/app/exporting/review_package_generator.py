@@ -132,9 +132,18 @@ class ReviewPackageGenerator:
     HISTORY_NAME = "08_chatgpt_review/review_history.json"
 
     @classmethod
-    def scoped_path(cls, workflow_id: str | None, relative_name: str) -> str:
-        """Resolve a workflow-scoped review path."""
-        return f"{workflow_artifact_prefix(workflow_id)}{relative_name}"
+    def scoped_path(
+        cls,
+        workflow_id: str | None,
+        relative_name: str,
+        *,
+        export_version: int | None = None,
+    ) -> str:
+        """Resolve a workflow-scoped (and optionally export-versioned) review path."""
+        prefix = workflow_artifact_prefix(workflow_id)
+        if export_version is not None:
+            return f"{prefix}07_packaging/v{export_version}/{relative_name}"
+        return f"{prefix}{relative_name}"
 
     def generate(
         self,
@@ -148,6 +157,7 @@ class ReviewPackageGenerator:
         dataset_card_markdown: str,
         export_manifest_payload: dict[str, Any],
         workflow_metadata: dict[str, Any],
+        export_version: int = 1,
         export_manifest_path: str | None = None,
         require_mandatory_reports: bool = True,
         max_size_bytes: int = 100 * 1024 * 1024,
@@ -281,7 +291,9 @@ class ReviewPackageGenerator:
         ).encode("utf-8")
 
         # 9. Persist schema alongside ZIP + build deterministic ZIP bytes
-        schema_rel = self.scoped_path(workflow_id, self.SCHEMA_NAME)
+        schema_rel = self.scoped_path(
+            workflow_id, self.SCHEMA_NAME, export_version=export_version
+        )
         save_immutable_bytes(
             storage=storage,
             project_slug=project_slug,
@@ -303,7 +315,9 @@ class ReviewPackageGenerator:
                 f"Review package size {len(zip_bytes)} exceeds limit {max_size_bytes}"
             )
 
-        pkg_rel = package_rel_override or self.scoped_path(workflow_id, self.PACKAGE_NAME)
+        pkg_rel = package_rel_override or self.scoped_path(
+            workflow_id, self.PACKAGE_NAME, export_version=export_version
+        )
         meta, _ = save_immutable_bytes(
             storage=storage,
             project_slug=project_slug,
@@ -354,6 +368,7 @@ class ReviewPackageGenerator:
 
         return ReviewPackageManifest(
             workflow_id=workflow_id,
+            export_version=export_version,
             dataset_name=dataset_name,
             created_at=created_at,
             package_path=pkg_rel,
@@ -394,7 +409,14 @@ class ReviewPackageGenerator:
                 f"Review result workflow_id {result.workflow_id!r} does not match {workflow_id!r}."
             )
 
-        pkg_path = package_rel or self.scoped_path(workflow_id, self.PACKAGE_NAME)
+        pkg_path = package_rel or self.scoped_path(
+            workflow_id, self.PACKAGE_NAME, export_version=result.export_version
+        )
+        if result.review_package_path is not None and result.review_package_path != pkg_path:
+            raise ReviewPackageError(
+                f"Review result review_package_path {result.review_package_path!r} does not "
+                f"match export v{result.export_version} package {pkg_path!r}."
+            )
         try:
             pkg_bytes = storage.read_file(project_slug, pkg_path)
         except Exception as exc:
@@ -418,6 +440,8 @@ class ReviewPackageGenerator:
 
         envelope = ImportedReviewEnvelope(
             review_result_id=str(uuid.uuid4()),
+            export_version=result.export_version,
+            review_package_path=pkg_path,
             imported_at=datetime.now(timezone.utc).isoformat(),
             verified_by_operator=False,
             accepted=False,
@@ -427,8 +451,12 @@ class ReviewPackageGenerator:
             result=result,
         )
 
-        history_rel = self.scoped_path(workflow_id, self.HISTORY_NAME)
-        result_rel = self.scoped_path(workflow_id, self.RESULT_NAME)
+        history_rel = self.scoped_path(
+            workflow_id, self.HISTORY_NAME, export_version=result.export_version
+        )
+        result_rel = self.scoped_path(
+            workflow_id, self.RESULT_NAME, export_version=result.export_version
+        )
         history = self._load_history(storage, project_slug, history_rel)
         history.append({"event_type": "imported", **envelope.model_dump(mode="json")})
 
@@ -460,7 +488,9 @@ class ReviewPackageGenerator:
                 "Explicit operator confirmation (confirm_operator_reviewed=true) is required."
             )
 
-        history_rel = self.scoped_path(workflow_id, self.HISTORY_NAME)
+        history_rel = self.scoped_path(
+            workflow_id, self.HISTORY_NAME, export_version=request.export_version
+        )
         history = self._load_history(storage, project_slug, history_rel)
         matching_import = next(
             (
@@ -468,12 +498,14 @@ class ReviewPackageGenerator:
                 for entry in reversed(history)
                 if entry.get("event_type") == "imported"
                 and entry.get("review_result_id") == request.review_result_id
+                and entry.get("export_version", 1) == request.export_version
             ),
             None,
         )
         if matching_import is None:
             raise ReviewPackageError(
-                f"Imported review_result_id {request.review_result_id!r} not found in history."
+                f"Imported review_result_id {request.review_result_id!r} for export "
+                f"v{request.export_version} not found in history."
             )
 
         imported_checksum = matching_import.get("result", {}).get("review_package_checksum")
@@ -484,6 +516,7 @@ class ReviewPackageGenerator:
 
         record = ReviewAcceptanceRecord(
             acceptance_id=str(uuid.uuid4()),
+            export_version=request.export_version,
             review_result_id=request.review_result_id,
             review_package_checksum=request.review_package_checksum,
             operator_id=request.operator_id,
@@ -494,7 +527,9 @@ class ReviewPackageGenerator:
         )
 
         history.append({"event_type": "accepted", **record.model_dump(mode="json")})
-        acceptance_rel = self.scoped_path(workflow_id, self.ACCEPTANCE_NAME)
+        acceptance_rel = self.scoped_path(
+            workflow_id, self.ACCEPTANCE_NAME, export_version=request.export_version
+        )
         storage.save_file(
             project_slug,
             acceptance_rel,

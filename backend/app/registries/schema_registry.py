@@ -93,6 +93,96 @@ class SchemaRegistry:
         return schemas
 
     @staticmethod
+    def _validate_spec_value(
+        spec: SchemaFieldSpec,
+        value: Any,
+        field_path: str,
+        issues: list[RecordValidationIssue],
+    ) -> None:
+        if not _matches_type(value, spec.field_type):
+            issues.append(
+                RecordValidationIssue(
+                    field=field_path,
+                    severity="error",
+                    message=(
+                        f"Field {field_path!r} expected type {spec.field_type}, "
+                        f"got {type(value).__name__}"
+                    ),
+                )
+            )
+            return
+
+        if (
+            spec.field_type == "string"
+            and isinstance(value, str)
+            and spec.min_length is not None
+            and len(value.strip()) < spec.min_length
+        ):
+            issues.append(
+                RecordValidationIssue(
+                    field=field_path,
+                    severity="error",
+                    message=(
+                        f"Field {field_path!r} length {len(value.strip())} "
+                        f"is below minimum {spec.min_length}"
+                    ),
+                )
+            )
+
+        if spec.allowed_values is not None and str(value) not in spec.allowed_values:
+            issues.append(
+                RecordValidationIssue(
+                    field=field_path,
+                    severity="error",
+                    message=(
+                        f"Field {field_path!r} value {value!r} not in allowed values "
+                        f"{spec.allowed_values}"
+                    ),
+                )
+            )
+
+        if spec.field_type == "object" and spec.properties:
+            for prop_name, prop_spec in spec.properties.items():
+                prop_path = f"{field_path}.{prop_name}"
+                if prop_name not in value:
+                    if prop_spec.required:
+                        issues.append(
+                            RecordValidationIssue(
+                                field=prop_path,
+                                severity="error",
+                                message=f"Missing required field {prop_path!r}",
+                            )
+                        )
+                    continue
+                prop_val = value[prop_name]
+                if prop_val is None:
+                    if not prop_spec.nullable:
+                        issues.append(
+                            RecordValidationIssue(
+                                field=prop_path,
+                                severity="error",
+                                message=f"Field {prop_path!r} cannot be null",
+                            )
+                        )
+                    continue
+                SchemaRegistry._validate_spec_value(prop_spec, prop_val, prop_path, issues)
+
+        if spec.field_type == "array" and spec.items is not None:
+            for elem_idx, elem in enumerate(value):
+                elem_path = f"{field_path}[{elem_idx}]"
+                if elem is None:
+                    if not spec.items.nullable:
+                        issues.append(
+                            RecordValidationIssue(
+                                field=elem_path,
+                                severity="error",
+                                message=f"Array element {elem_path!r} cannot be null",
+                            )
+                        )
+                    continue
+                SchemaRegistry._validate_spec_value(spec.items, elem, elem_path, issues)
+
+    @staticmethod
     def validate_record(
         schema: DatasetSchemaDefinition,
         record: dict[str, Any],
@@ -100,7 +190,7 @@ class SchemaRegistry:
         """Validate a single dataset record against a DatasetSchemaDefinition."""
         issues: list[RecordValidationIssue] = []
         for spec in schema.fields:
-            if spec.name not in record or record[spec.name] is None:
+            if spec.name not in record:
                 if spec.required:
                     issues.append(
                         RecordValidationIssue(
@@ -112,47 +202,18 @@ class SchemaRegistry:
                 continue
 
             value = record[spec.name]
-            if not _matches_type(value, spec.field_type):
-                issues.append(
-                    RecordValidationIssue(
-                        field=spec.name,
-                        severity="error",
-                        message=(
-                            f"Field {spec.name!r} expected type {spec.field_type}, "
-                            f"got {type(value).__name__}"
-                        ),
+            if value is None:
+                if not spec.nullable:
+                    issues.append(
+                        RecordValidationIssue(
+                            field=spec.name,
+                            severity="error",
+                            message=f"Field {spec.name!r} cannot be null",
+                        )
                     )
-                )
                 continue
 
-            if (
-                spec.field_type == "string"
-                and isinstance(value, str)
-                and spec.min_length is not None
-                and len(value.strip()) < spec.min_length
-            ):
-                issues.append(
-                    RecordValidationIssue(
-                        field=spec.name,
-                        severity="error",
-                        message=(
-                            f"Field {spec.name!r} length {len(value.strip())} "
-                            f"is below minimum {spec.min_length}"
-                        ),
-                    )
-                )
-
-            if spec.allowed_values is not None and str(value) not in spec.allowed_values:
-                issues.append(
-                    RecordValidationIssue(
-                        field=spec.name,
-                        severity="error",
-                        message=(
-                            f"Field {spec.name!r} value {value!r} not in allowed values "
-                            f"{spec.allowed_values}"
-                        ),
-                    )
-                )
+            SchemaRegistry._validate_spec_value(spec, value, spec.name, issues)
         return issues
 
 

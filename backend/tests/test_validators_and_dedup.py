@@ -359,3 +359,132 @@ def test_nested_schema_validation_and_malformed_records(tmp_path: Path) -> None:
     assert "SCHEMA_NESTED_CONSTRAINT" in rules
     assert "SCHEMA_REQUIRED_FIELD_MISSING" in rules
 
+
+def test_nullable_schema_semantics_four_combinations(tmp_path: Path) -> None:
+    """Verify all 4 (required, nullable) combinations across top-level, nested, and array items."""
+    schemas_dir = tmp_path / "null_schemas"
+    schemas_dir.mkdir()
+    (schemas_dir / "nullmatrix.v1.json").write_text(
+        json.dumps(
+            {
+                "schema_id": "nullmatrix",
+                "version": "v1",
+                "title": "Nullable Matrix",
+                "description": "All 4 required/nullable combinations",
+                "fields": [
+                    {
+                        "name": "record_id",
+                        "field_type": "string",
+                        "required": True,
+                        "nullable": False,
+                    },
+                    {
+                        "name": "req_nonnull",
+                        "field_type": "string",
+                        "required": True,
+                        "nullable": False,
+                    },
+                    {
+                        "name": "req_null",
+                        "field_type": "string",
+                        "required": True,
+                        "nullable": True,
+                    },
+                    {
+                        "name": "opt_nonnull",
+                        "field_type": "string",
+                        "required": False,
+                        "nullable": False,
+                    },
+                    {
+                        "name": "opt_null",
+                        "field_type": "string",
+                        "required": False,
+                        "nullable": True,
+                    },
+                    {
+                        "name": "obj",
+                        "field_type": "object",
+                        "required": True,
+                        "nullable": False,
+                        "properties": {
+                            "p_req_null": {
+                                "name": "p_req_null",
+                                "field_type": "integer",
+                                "required": True,
+                                "nullable": True,
+                            },
+                            "p_opt_nonnull": {
+                                "name": "p_opt_nonnull",
+                                "field_type": "integer",
+                                "required": False,
+                                "nullable": False,
+                            },
+                        },
+                    },
+                    {
+                        "name": "arr_nullable",
+                        "field_type": "array",
+                        "required": True,
+                        "nullable": False,
+                        "items": {
+                            "name": "el",
+                            "field_type": "string",
+                            "nullable": True,
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = SchemaRegistry(schemas_dir)
+    schema = reg.load_schema("nullmatrix")
+    pipeline = ValidationPipeline()
+
+    # Valid: req_null=None (key present!), opt_nonnull absent, opt_null=None,
+    # nested p_req_null=None, p_opt_nonnull absent, arr_nullable has None element
+    valid_rec = {
+        "record_id": "ok-1",
+        "req_nonnull": "hello",
+        "req_null": None,
+        "opt_null": None,
+        "obj": {"p_req_null": None},
+        "arr_nullable": ["a", None, "b"],
+    }
+    assert reg.validate_record(schema, valid_rec) == []
+    assert pipeline.validate(
+        schema_registry=reg, schema_id="nullmatrix", records=[valid_rec]
+    ).passed
+
+    # Invalid 1: req_null missing completely (required=True, nullable=True still requires key!)
+    missing_req_null = {
+        "record_id": "bad-1",
+        "req_nonnull": "hello",
+        "obj": {"p_req_null": 1},
+        "arr_nullable": ["a"],
+    }
+    assert len(reg.validate_record(schema, missing_req_null)) >= 1
+    assert not pipeline.validate(
+        schema_registry=reg, schema_id="nullmatrix", records=[missing_req_null]
+    ).passed
+
+    # Invalid 2: opt_nonnull explicitly None (required=False, nullable=False rejects None!)
+    explicit_null_opt = {
+        "record_id": "bad-2",
+        "req_nonnull": "hello",
+        "req_null": "x",
+        "opt_nonnull": None,
+        "obj": {"p_req_null": 1, "p_opt_nonnull": None},
+        "arr_nullable": ["a"],
+    }
+    reg_issues = reg.validate_record(schema, explicit_null_opt)
+    assert any(i.field == "opt_nonnull" for i in reg_issues)
+    assert any(i.field == "obj.p_opt_nonnull" for i in reg_issues)
+    val_rep = pipeline.validate(
+        schema_registry=reg, schema_id="nullmatrix", records=[explicit_null_opt]
+    )
+    assert not val_rep.passed
+    assert any(f.field == "opt_nonnull" for f in val_rep.findings)
+    assert any(f.field == "obj.p_opt_nonnull" for f in val_rep.findings)
+

@@ -55,6 +55,7 @@ class ReviewPackageManifest(BaseModel):
     """Manifest of files inside chatgpt_review_package.zip."""
 
     workflow_id: str
+    export_version: int = Field(default=1, ge=1)
     dataset_name: str
     created_at: str
     package_path: str
@@ -76,6 +77,7 @@ class ChatGPTReviewResult(BaseModel):
     """Validated contract for an imported independent ChatGPT QA review result."""
 
     workflow_id: str = Field(min_length=1)
+    export_version: int = Field(default=1, ge=1)
     dataset_name: str = Field(min_length=1)
     review_status: Literal["approved", "needs_revision", "blocked"]
     findings: list[ChatGPTReviewFinding] = Field(default_factory=list)
@@ -84,6 +86,7 @@ class ChatGPTReviewResult(BaseModel):
     recommended_actions: list[str] = Field(default_factory=list)
     reviewer_type: str = Field(min_length=1)
     reviewed_at: str = Field(min_length=1)
+    review_package_path: str | None = None
     review_package_checksum: str = Field(min_length=64, max_length=64)
     review_performed: bool
 
@@ -92,6 +95,8 @@ class ImportedReviewEnvelope(BaseModel):
     """Audit envelope for an imported (not yet operator-accepted) external review."""
 
     review_result_id: str
+    export_version: int = Field(default=1, ge=1)
+    review_package_path: str
     imported_at: str
     verified_by_operator: bool = False
     accepted: bool = False
@@ -108,6 +113,7 @@ class ImportedReviewEnvelope(BaseModel):
 class ReviewAcceptanceRequest(BaseModel):
     """Explicit operator confirmation accepting a previously imported review result."""
 
+    export_version: int = Field(default=1, ge=1)
     review_result_id: str = Field(min_length=1)
     review_package_checksum: str = Field(min_length=64, max_length=64)
     operator_id: str = Field(min_length=1)
@@ -118,6 +124,7 @@ class ReviewAcceptanceRecord(BaseModel):
     """Auditable record of explicit operator acceptance of an imported review result."""
 
     acceptance_id: str
+    export_version: int = Field(default=1, ge=1)
     review_result_id: str
     review_package_checksum: str
     operator_id: str

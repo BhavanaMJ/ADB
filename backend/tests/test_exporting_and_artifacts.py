@@ -15,6 +15,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
+from app.agents.base import AgentExecutionContext
+from app.agents.exporter.agent import ExporterAgent, ExporterInput
 from app.api.artifacts import get_artifact_service
 from app.api.workflows import get_workflow_service
 from app.benchmarking import BenchmarkEngine
@@ -24,6 +26,7 @@ from app.database.models import ArtifactType, DatasetArtifact
 from app.database.session import create_db_engine, get_db
 from app.exporting import (
     ExportConflictError,
+    ExportEngineError,
     ExportService,
     JsonlExporter,
     ParquetExporter,
@@ -520,7 +523,7 @@ def test_review_import_unverified_and_explicit_acceptance(tmp_path: Path) -> Non
     )
     hist = json.loads(
         storage.read_file(
-            "acc-proj", gen.scoped_path(wf_id, gen.HISTORY_NAME)
+            "acc-proj", gen.scoped_path(wf_id, gen.HISTORY_NAME, export_version=1)
         ).decode("utf-8")
     )
     assert [h["event_type"] for h in hist] == ["imported", "accepted", "imported"]
@@ -828,3 +831,437 @@ async def test_two_workflow_isolation_download_integrity_and_e2e_apis(tmp_path: 
             db.commit()
             bad_art_id = str(bad_art.id)
         assert client.get(f"/api/v1/artifacts/{bad_art_id}/download").status_code == 403
+
+
+def test_export_spec_digest_and_versioned_review_packages(tmp_path: Path) -> None:
+    """Any material spec change creates a new version & independent review package."""
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("spec-digest")
+    reg = SchemaRegistry(Settings().resolved_schemas_dir)
+    schema = reg.load_schema("qa-pairs")
+    records = _sample_records()
+    wf_id = "wf-digest"
+    _seed_mandatory_reports(
+        storage=storage,
+        project_slug="spec-digest",
+        workflow_id=wf_id,
+        schema_reg=reg,
+        records=records,
+    )
+
+    svc = ExportService()
+    base_kwargs = {
+        "storage": storage,
+        "project_id": "p1",
+        "project_slug": "spec-digest",
+        "workflow_id": wf_id,
+        "dataset_name": "DigestDS",
+        "dataset_type": "qa-pairs",
+        "description": "Original description",
+        "schema": schema,
+        "records": records,
+        "splits": {"train": [records[0]], "test": [records[1]]},
+        "provenance_summary": {"synthetic": 1, "sourced": 1},
+    }
+
+    r1 = svc.export_dataset(**base_kwargs)  # type: ignore[arg-type]
+    assert r1.export_version == 1
+
+    # Identical spec reuses v1
+    r1_same = svc.export_dataset(**base_kwargs)  # type: ignore[arg-type]
+    assert r1_same.export_version == 1
+
+    # Changed schema -> v2
+    schema_v2 = schema.model_copy(update={"description": "Changed schema desc"})
+    r2 = svc.export_dataset(**{**base_kwargs, "schema": schema_v2})  # type: ignore[arg-type]
+    assert r2.export_version == 2
+
+    # Changed split contents -> v3
+    r3 = svc.export_dataset(
+        **{**base_kwargs, "splits": {"train": [records[1]], "test": [records[0]]}}  # type: ignore[arg-type]
+    )
+    assert r3.export_version == 3
+
+    # Changed provenance -> v4
+    r4 = svc.export_dataset(
+        **{**base_kwargs, "provenance_summary": {"synthetic": 2, "sourced": 0}}  # type: ignore[arg-type]
+    )
+    assert r4.export_version == 4
+
+    # Changed dataset card description -> v5
+    r5 = svc.export_dataset(
+        **{**base_kwargs, "description": "Updated description"}  # type: ignore[arg-type]
+    )
+    assert r5.export_version == 5
+
+    # Pinned v1 with changed spec raises ExportConflictError
+    with pytest.raises(ExportConflictError):
+        svc.export_dataset(
+            **{**base_kwargs, "export_version": 1, "description": "Conflict"}  # type: ignore[arg-type]
+        )
+
+    # Both v1 and v2 review ZIPs exist independently with distinct checksums
+    assert r1.review_package_path is not None and r2.review_package_path is not None
+    assert r1.review_package_path != r2.review_package_path
+    assert r1.review_package_checksum != r2.review_package_checksum
+
+    # Importing v1 result against v2 checksum must fail; importing against v1 succeeds
+    gen = ReviewPackageGenerator()
+    v1_payload = {
+        "workflow_id": wf_id,
+        "export_version": 1,
+        "dataset_name": "DigestDS",
+        "review_status": "approved",
+        "findings": [],
+        "severity": "info",
+        "affected_record_ids": [],
+        "recommended_actions": [],
+        "reviewer_type": "chatgpt_independent",
+        "reviewed_at": "2026-12-02T12:00:00Z",
+        "review_package_checksum": r2.review_package_checksum,
+        "review_performed": True,
+    }
+    with pytest.raises(ReviewPackageError, match="checksum mismatch"):
+        gen.validate_and_import_result(
+            storage=storage, project_slug="spec-digest", workflow_id=wf_id, payload=v1_payload
+        )
+
+    v1_payload["review_package_checksum"] = r1.review_package_checksum
+    env1 = gen.validate_and_import_result(
+        storage=storage, project_slug="spec-digest", workflow_id=wf_id, payload=v1_payload
+    )
+    assert env1.export_version == 1
+    gen.accept_review_result(
+        storage=storage,
+        project_slug="spec-digest",
+        workflow_id=wf_id,
+        request=ReviewAcceptanceRequest(
+            export_version=1,
+            review_result_id=env1.review_result_id,
+            review_package_checksum=str(r1.review_package_checksum),
+            operator_id="alice",
+            confirm_operator_reviewed=True,
+        ),
+    )
+
+    # Accepting v1 does NOT create acceptance for v2
+    with pytest.raises(ReviewPackageError, match="not found in history"):
+        gen.accept_review_result(
+            storage=storage,
+            project_slug="spec-digest",
+            workflow_id=wf_id,
+            request=ReviewAcceptanceRequest(
+                export_version=2,
+                review_result_id=env1.review_result_id,
+                review_package_checksum=str(r1.review_package_checksum),
+                operator_id="alice",
+                confirm_operator_reviewed=True,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_fallback_exporter_workflow_isolation(tmp_path: Path) -> None:
+    """Two fallback ExporterAgent calls under the same project stay workflow-isolated."""
+    storage = StorageService(LocalStorage(tmp_path / "projects"))
+    storage.create_project_workspace("fallback-proj")
+    ctx = AgentExecutionContext(storage_service=storage)
+    agent = ExporterAgent()
+
+    res_a = await agent.run(
+        ExporterInput(
+            project_slug="fallback-proj",
+            workflow_id="wf-fallback-a",
+            dataset_name="Fallback A",
+            schema_id="qa-pairs",
+            record_count=1,
+            validation_passed=True,
+            review_status="passed",
+        ),
+        ctx,
+    )
+    res_b = await agent.run(
+        ExporterInput(
+            project_slug="fallback-proj",
+            workflow_id="wf-fallback-b",
+            dataset_name="Fallback B",
+            schema_id="qa-pairs",
+            record_count=2,
+            validation_passed=True,
+            review_status="passed",
+        ),
+        ctx,
+    )
+    assert res_a.output is not None and res_b.output is not None
+    assert (
+        res_a.output.manifest_path
+        == "workflows/wf-fallback-a/07_packaging/export_handoff_manifest.json"
+    )
+    assert (
+        res_b.output.manifest_path
+        == "workflows/wf-fallback-b/07_packaging/export_handoff_manifest.json"
+    )
+    man_a = json.loads(storage.read_file("fallback-proj", res_a.output.manifest_path))
+    man_b = json.loads(storage.read_file("fallback-proj", res_b.output.manifest_path))
+    assert man_a["dataset_name"] == "Fallback A"
+    assert man_b["dataset_name"] == "Fallback B"
+
+
+def test_parquet_numeric_roundtrip_and_precision_guards(tmp_path: Path) -> None:
+    """Verify int64, float64 logical numeric equivalence, bool rejection & precision guards."""
+    storage = StorageService(LocalStorage(tmp_path / "projects"))
+    storage.create_project_workspace("num-pq")
+    schema = DatasetSchemaDefinition(
+        schema_id="numtest",
+        version="v1",
+        title="Numeric",
+        description="Numeric Parquet test",
+        fields=[
+            SchemaFieldSpec(name="record_id", field_type="string", required=True),
+            SchemaFieldSpec(name="num_val", field_type="number", required=False, nullable=True),
+            SchemaFieldSpec(name="int_val", field_type="integer", required=False, nullable=True),
+        ],
+    )
+    exporter = ParquetExporter()
+
+    # Valid: int in number field (42 -> 42.0), float, large int64, mixed inferred numeric, null
+    info = exporter.export_records(
+        storage=storage,
+        project_slug="num-pq",
+        schema=schema,
+        records=[
+            {"record_id": "1", "num_val": 42, "int_val": 2**62, "extra_num": 10},
+            {"record_id": "2", "num_val": 3.5, "int_val": -100, "extra_num": 2.5},
+            {"record_id": "3", "num_val": None, "int_val": None, "extra_num": None},
+        ],
+        relative_path="07_packaging/parquet/num_ok.parquet",
+    )
+    assert info.verified is True
+
+    # Boolean in integer or number field must be rejected
+    with pytest.raises(ExportEngineError, match="cannot encode bool"):
+        exporter.export_records(
+            storage=storage,
+            project_slug="num-pq",
+            schema=schema,
+            records=[{"record_id": "bad-bool", "num_val": True, "int_val": 1}],
+            relative_path="07_packaging/parquet/bad_bool.parquet",
+        )
+
+    # Large int losing precision in float64 must be rejected
+    with pytest.raises(ExportEngineError, match="loses precision"):
+        exporter.export_records(
+            storage=storage,
+            project_slug="num-pq",
+            schema=schema,
+            records=[{"record_id": "bad-prec", "num_val": (2**60) + 1, "int_val": 1}],
+            relative_path="07_packaging/parquet/bad_prec.parquet",
+        )
+
+    # Out-of-bounds int64 must be rejected
+    with pytest.raises(ExportEngineError, match="exceeds lossless int64"):
+        exporter.export_records(
+            storage=storage,
+            project_slug="num-pq",
+            schema=schema,
+            records=[{"record_id": "bad-i64", "num_val": 1.0, "int_val": 2**63 + 5}],
+            relative_path="07_packaging/parquet/bad_i64.parquet",
+        )
+
+
+def test_concurrent_export_version_reservation_and_recovery(tmp_path: Path) -> None:
+    """Verify atomic reservation under concurrent identical, differing, failing, and stale runs."""
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("conc-proj")
+    reg = SchemaRegistry(Settings().resolved_schemas_dir)
+    schema = reg.load_schema("qa-pairs")
+    recs_a = _sample_records()
+    recs_b = [recs_a[0]]
+    svc = ExportService()
+
+    # 1. Two concurrent identical requests converge on v1
+    barrier = threading.Barrier(2)
+    results: list[object] = []
+    errors: list[Exception] = []
+
+    def _run_identical() -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            res = svc.export_dataset(
+                storage=storage,
+                project_id="p1",
+                project_slug="conc-proj",
+                workflow_id="wf-c1",
+                dataset_name="ConcDS",
+                dataset_type="qa-pairs",
+                schema=schema,
+                records=recs_a,  # type: ignore[arg-type]
+                include_review_package=False,
+            )
+            results.append(res)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_identical)
+    t2 = threading.Thread(target=_run_identical)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors
+    assert len(results) == 2
+    assert {r.export_version for r in results} == {1}  # type: ignore[attr-defined]
+
+    # 2. Two concurrent different requests claim distinct versions (v1 and v2)
+    barrier2 = threading.Barrier(2)
+    diff_versions: list[int] = []
+    diff_errors: list[Exception] = []
+
+    def _run_diff(recs: list[dict[str, object]]) -> None:
+        try:
+            barrier2.wait(timeout=3.0)
+            res = svc.export_dataset(
+                storage=storage,
+                project_id="p1",
+                project_slug="conc-proj",
+                workflow_id="wf-c2",
+                dataset_name="ConcDS2",
+                dataset_type="qa-pairs",
+                schema=schema,
+                records=recs,  # type: ignore[arg-type]
+                include_review_package=False,
+            )
+            diff_versions.append(res.export_version)
+        except Exception as exc:
+            diff_errors.append(exc)
+
+    td1 = threading.Thread(target=_run_diff, args=(recs_a,))
+    td2 = threading.Thread(target=_run_diff, args=(recs_b,))
+    td1.start()
+    td2.start()
+    td1.join(timeout=5.0)
+    td2.join(timeout=5.0)
+    assert not diff_errors
+    assert sorted(diff_versions) == [1, 2]
+
+    # 3. Same pinned version concurrently with different content -> one succeeds, one conflicts
+    entered_reserve = threading.Event()
+    release_reserve = threading.Event()
+    pin_outcomes: list[str] = []
+
+    def _hold_after_reserve(_ver: int) -> None:
+        entered_reserve.set()
+        release_reserve.wait(timeout=3.0)
+
+    def _pinned_first() -> None:
+        try:
+            svc.export_dataset(
+                storage=storage,
+                project_id="p1",
+                project_slug="conc-proj",
+                workflow_id="wf-c3",
+                dataset_name="ConcPin",
+                dataset_type="qa-pairs",
+                export_version=1,
+                schema=schema,
+                records=recs_a,  # type: ignore[arg-type]
+                include_review_package=False,
+                after_reserve_hook=_hold_after_reserve,
+            )
+            pin_outcomes.append("ok")
+        except Exception as exc:
+            pin_outcomes.append(type(exc).__name__)
+
+    tp1 = threading.Thread(target=_pinned_first)
+    tp1.start()
+    assert entered_reserve.wait(timeout=3.0)
+
+    with pytest.raises(ExportConflictError):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="conc-proj",
+            workflow_id="wf-c3",
+            dataset_name="ConcPin",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=recs_b,  # type: ignore[arg-type]
+            include_review_package=False,
+        )
+    release_reserve.set()
+    tp1.join(timeout=5.0)
+    assert pin_outcomes == ["ok"]
+
+    # 4. Failing after reservation cleans up reservation so retry succeeds
+    with (
+        patch.object(ParquetExporter, "export_with_splits", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="conc-proj",
+            workflow_id="wf-c4",
+            dataset_name="ConcFail",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=recs_a,  # type: ignore[arg-type]
+            include_review_package=False,
+        )
+    assert not (
+        projects_dir / "conc-proj" / "workflows/wf-c4/07_packaging/.v1.reservation"
+    ).exists()
+    retry_ok = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="conc-proj",
+        workflow_id="wf-c4",
+        dataset_name="ConcFail",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=recs_a,  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    assert retry_ok.export_version == 1
+
+    # 5. Abandoned expired reservation is recovered safely while completed v1 stays intact
+    abandoned_res = (
+        projects_dir / "conc-proj" / "workflows/wf-c5/07_packaging/.v1.reservation"
+    )
+    abandoned_dir = projects_dir / "conc-proj" / "workflows/wf-c5/07_packaging/v1"
+    abandoned_dir.mkdir(parents=True, exist_ok=True)
+    (abandoned_dir / "stale.tmp").write_text("partial", encoding="utf-8")
+    abandoned_res.write_text(
+        json.dumps(
+            {
+                "owner": "crashed",
+                "content_digest": "other",
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    recovered = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="conc-proj",
+        workflow_id="wf-c5",
+        dataset_name="ConcRec",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=recs_a,  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    assert recovered.export_version == 1
+    assert not (abandoned_dir / "stale.tmp").exists()
+    # Earlier completed wf-c4/v1 remained completely intact
+    assert (
+        projects_dir / "conc-proj" / "workflows/wf-c4/07_packaging/v1/export_manifest.json"
+    ).is_file()

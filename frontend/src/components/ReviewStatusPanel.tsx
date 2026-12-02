@@ -8,6 +8,7 @@ import type {
 interface ReviewStatusPanelProps {
   exportsData: WorkflowExportsResponse | null;
   workflowRunId: string | null;
+  onSelectExportVersion?: (version: number) => Promise<void>;
   onImportReviewResult: (
     workflowRunId: string,
     payload: ChatGPTReviewResult
@@ -31,6 +32,7 @@ const STATE_LABELS: Record<string, string> = {
 export function ReviewStatusPanel({
   exportsData,
   workflowRunId,
+  onSelectExportVersion,
   onImportReviewResult,
   onAcceptReviewResult,
 }: ReviewStatusPanelProps) {
@@ -44,6 +46,8 @@ export function ReviewStatusPanel({
   const [acceptError, setAcceptError] = useState<string | null>(null);
 
   const reviewState = exportsData?.review_state ?? "not_generated";
+  const exportVersion = exportsData?.export_version ?? 1;
+  const availableVersions = exportsData?.available_export_versions ?? [];
   const latest = exportsData?.latest_review_result ?? null;
   const acceptance = exportsData?.latest_acceptance ?? null;
 
@@ -74,6 +78,7 @@ export function ReviewStatusPanel({
     setAccepting(true);
     try {
       await onAcceptReviewResult(workflowRunId, {
+        export_version: latest.export_version ?? exportVersion,
         review_result_id: latest.review_result_id,
         review_package_checksum: latest.result.review_package_checksum,
         operator_id: operatorId.trim(),
@@ -101,15 +106,39 @@ export function ReviewStatusPanel({
             unverified until explicitly accepted by an operator.
           </p>
         </div>
-        <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-200">
-          {STATE_LABELS[reviewState] ?? reviewState}
-        </span>
+        <div className="flex items-center gap-2">
+          {availableVersions.length > 0 && onSelectExportVersion && (
+            <select
+              aria-label="Export Version"
+              value={exportVersion}
+              onChange={(e) =>
+                void onSelectExportVersion(Number(e.target.value))
+              }
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-xs text-slate-200"
+            >
+              {availableVersions.map((ver) => (
+                <option key={ver} value={ver}>
+                  v{ver}
+                </option>
+              ))}
+            </select>
+          )}
+          <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-200">
+            {STATE_LABELS[reviewState] ?? reviewState}
+          </span>
+        </div>
       </div>
 
       {exportsData?.review_package_checksum && (
-        <p className="mt-3 text-xs font-mono text-slate-400 break-all">
-          Package SHA-256: {exportsData.review_package_checksum}
-        </p>
+        <div className="mt-3 text-xs font-mono text-slate-400 break-all space-y-0.5">
+          <p>
+            Export Version: v{exportVersion}
+            {exportsData.review_package_path
+              ? ` · ${exportsData.review_package_path}`
+              : ""}
+          </p>
+          <p>Package SHA-256: {exportsData.review_package_checksum}</p>
+        </div>
       )}
 
       {latest && (

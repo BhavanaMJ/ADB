@@ -2,7 +2,7 @@
 
 ## Overview
 
-`ReviewPackageGenerator` (`backend/app/exporting/review_package_generator.py`) produces a self-contained, workflow-scoped QA handoff archive at `workflows/{workflow_id}/08_chatgpt_review/chatgpt_review_package.zip` alongside `CHATGPT_REVIEW_RESULT.schema.json`.
+`ReviewPackageGenerator` (`backend/app/exporting/review_package_generator.py`) produces a self-contained, workflow- and export-version-scoped QA handoff archive at `workflows/{workflow_id}/07_packaging/v{N}/08_chatgpt_review/chatgpt_review_package.zip` alongside `CHATGPT_REVIEW_RESULT.schema.json`.
 
 ## Package Contents & ZIP Hardening
 

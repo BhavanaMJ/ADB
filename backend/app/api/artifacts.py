@@ -76,8 +76,11 @@ class WorkflowExportsResponse(BaseModel):
     workflow_run_id: str
     project_id: str
     status: str
+    export_version: int = 1
+    available_export_versions: list[int] = Field(default_factory=list)
     export_manifest: dict[str, Any] | None = None
     review_package_exists: bool
+    review_package_path: str | None = None
     review_package_checksum: str | None = None
     review_state: str
     latest_review_result: dict[str, Any] | None = None
@@ -197,11 +200,14 @@ def get_workflow_benchmark(
 )
 def get_workflow_exports(
     workflow_run_id: uuid.UUID,
+    export_version: int | None = None,
     service: ArtifactService = Depends(get_artifact_service),
 ) -> WorkflowExportsResponse:
     """Return workflow-scoped export manifest, review status, and artifacts."""
     try:
-        payload = service.get_workflow_exports(workflow_run_id)
+        payload = service.get_workflow_exports(
+            workflow_run_id, export_version=export_version
+        )
     except ArtifactNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return WorkflowExportsResponse.model_validate(payload)

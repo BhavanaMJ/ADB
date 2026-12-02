@@ -423,7 +423,11 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
             workflow_run_id: "wf-1",
             project_id: "proj-1",
             status: "completed",
+            export_version: 1,
+            available_export_versions: [1],
             review_package_exists: true,
+            review_package_path:
+              "workflows/wf-1/07_packaging/v1/08_chatgpt_review/chatgpt_review_package.zip",
             review_package_checksum: "abc123",
             review_state: "review_pending",
             latest_review_result: null,
@@ -483,12 +487,19 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
             workflow_run_id: "wf-1",
             project_id: "proj-1",
             status: "completed",
+            export_version: 1,
+            available_export_versions: [1],
             export_manifest: null,
             review_package_exists: true,
+            review_package_path:
+              "workflows/wf-1/07_packaging/v1/08_chatgpt_review/chatgpt_review_package.zip",
             review_package_checksum: "abc123",
             review_state: "review_result_imported_unverified",
             latest_review_result: {
               review_result_id: "rev-res-1",
+              export_version: 1,
+              review_package_path:
+                "workflows/wf-1/07_packaging/v1/08_chatgpt_review/chatgpt_review_package.zip",
               imported_at: "2026-12-02T00:00:00Z",
               verified_by_operator: false,
               accepted: false,
@@ -549,6 +560,7 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
     expect(
       screen.getByText(/Explicit Operator Acceptance Required/i)
     ).toBeInTheDocument();
+    expect(screen.getByText(/Export Version: v1/i)).toBeInTheDocument();
     expect(screen.getByText(/wf=wf-1/i)).toBeInTheDocument();
     expect(screen.getAllByRole("link", { name: /Download/i })).toHaveLength(2);
   });

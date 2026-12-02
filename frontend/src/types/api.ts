@@ -359,6 +359,7 @@ export interface ExportManifest {
 
 export interface ChatGPTReviewResult {
   workflow_id: string;
+  export_version?: number;
   dataset_name: string;
   review_status: "approved" | "needs_revision" | "blocked";
   findings: Array<{
@@ -372,12 +373,15 @@ export interface ChatGPTReviewResult {
   recommended_actions: string[];
   reviewer_type: string;
   reviewed_at: string;
+  review_package_path?: string | null;
   review_package_checksum: string;
   review_performed: boolean;
 }
 
 export interface ImportedReviewEnvelope {
   review_result_id: string;
+  export_version: number;
+  review_package_path: string;
   imported_at: string;
   verified_by_operator: boolean;
   accepted: boolean;
@@ -391,6 +395,7 @@ export interface ImportedReviewEnvelope {
 }
 
 export interface ReviewAcceptanceRequest {
+  export_version: number;
   review_result_id: string;
   review_package_checksum: string;
   operator_id: string;
@@ -399,6 +404,7 @@ export interface ReviewAcceptanceRequest {
 
 export interface ReviewAcceptanceRecord {
   acceptance_id: string;
+  export_version: number;
   review_result_id: string;
   review_package_checksum: string;
   operator_id: string;
@@ -412,8 +418,11 @@ export interface WorkflowExportsResponse {
   workflow_run_id: string;
   project_id: string;
   status: string;
+  export_version: number;
+  available_export_versions: number[];
   export_manifest: ExportManifest | null;
   review_package_exists: boolean;
+  review_package_path: string | null;
   review_package_checksum: string | null;
   review_state: string;
   latest_review_result: ImportedReviewEnvelope | null;

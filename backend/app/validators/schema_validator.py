@@ -148,9 +148,8 @@ class SchemaValidator:
         if spec.field_type == "object" and spec.properties:
             for prop_name, prop_spec in spec.properties.items():
                 prop_path = f"{field_path}.{prop_name}"
-                if prop_name not in value or value[prop_name] is None:
-                    is_null = prop_name in value and value[prop_name] is None
-                    if prop_spec.required or (is_null and not prop_spec.nullable):
+                if prop_name not in value:
+                    if prop_spec.required:
                         invalid_indices.add(idx)
                         findings.append(
                             ValidationFinding(
@@ -158,9 +157,27 @@ class SchemaValidator:
                                 severity=FindingSeverity.ERROR,
                                 record_id=rec_id,
                                 field=prop_path,
-                                message=f"Missing or null nested property {prop_path!r}.",
+                                message=f"Missing required nested property {prop_path!r}.",
                                 recommended_correction=(
-                                    f"Populate non-null value for nested property {prop_path!r}."
+                                    f"Populate nested property {prop_path!r}."
+                                ),
+                                blocking=True,
+                            )
+                        )
+                    continue
+                prop_val = value[prop_name]
+                if prop_val is None:
+                    if not prop_spec.nullable:
+                        invalid_indices.add(idx)
+                        findings.append(
+                            ValidationFinding(
+                                rule_id="SCHEMA_NESTED_CONSTRAINT",
+                                severity=FindingSeverity.ERROR,
+                                record_id=rec_id,
+                                field=prop_path,
+                                message=f"Nested property {prop_path!r} cannot be null.",
+                                recommended_correction=(
+                                    f"Provide a non-null value for {prop_path!r}."
                                 ),
                                 blocking=True,
                             )
@@ -168,7 +185,7 @@ class SchemaValidator:
                     continue
                 self._validate_field_value(
                     spec=prop_spec,
-                    value=value[prop_name],
+                    value=prop_val,
                     field_path=prop_path,
                     rec_id=rec_id,
                     idx=idx,
@@ -297,7 +314,7 @@ class SchemaValidator:
                     )
 
             for spec in schema.fields:
-                if spec.name not in record or record[spec.name] is None:
+                if spec.name not in record:
                     if spec.required:
                         invalid_indices.add(idx)
                         findings.append(
@@ -306,9 +323,27 @@ class SchemaValidator:
                                 severity=FindingSeverity.ERROR,
                                 record_id=rec_id,
                                 field=spec.name,
-                                message=f"Missing or null required field {spec.name!r}.",
+                                message=f"Missing required field {spec.name!r}.",
                                 recommended_correction=(
-                                    f"Populate non-null value for required field {spec.name!r}."
+                                    f"Populate required field {spec.name!r}."
+                                ),
+                                blocking=True,
+                            )
+                        )
+                    continue
+
+                if record[spec.name] is None:
+                    if not spec.nullable:
+                        invalid_indices.add(idx)
+                        findings.append(
+                            ValidationFinding(
+                                rule_id="SCHEMA_REQUIRED_FIELD_MISSING",
+                                severity=FindingSeverity.ERROR,
+                                record_id=rec_id,
+                                field=spec.name,
+                                message=f"Field {spec.name!r} cannot be null.",
+                                recommended_correction=(
+                                    f"Provide a non-null value for {spec.name!r}."
                                 ),
                                 blocking=True,
                             )

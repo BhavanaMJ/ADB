@@ -106,32 +106,33 @@ class ArtifactService:
         self._db.commit()
         return artifact
 
-    def _find_latest_export_manifest_path(self, project_slug: str, prefix: str) -> str | None:
-        """Find the latest versioned export_manifest.json under workflow packaging."""
+    def _list_export_manifest_versions(
+        self, project_slug: str, prefix: str
+    ) -> dict[int, str]:
+        """Return mapping of export_version -> export_manifest.json relative path."""
         packaging_prefix = f"{prefix}07_packaging"
         try:
             files = self._storage.list_files(project_slug, packaging_prefix)
         except Exception:
-            return None
+            return {}
 
-        best_ver = -1
-        best_path: str | None = None
+        versions: dict[int, str] = {}
         for f in files:
             rel = f.relative_path
-            if not rel.endswith("/export_manifest.json"):
+            if not rel.endswith("/export_manifest.json") or "/huggingface/" in rel:
                 continue
-            if "/huggingface/" in rel:
-                continue
-            parts = rel.split("/")
-            # Expect .../07_packaging/v{N}/export_manifest.json
-            ver = 0
-            for part in parts:
+            for part in rel.split("/"):
                 if part.startswith("v") and part[1:].isdigit():
-                    ver = int(part[1:])
-            if ver >= best_ver:
-                best_ver = ver
-                best_path = rel
-        return best_path
+                    versions[int(part[1:])] = rel
+                    break
+        return dict(sorted(versions.items()))
+
+    def _find_latest_export_manifest_path(self, project_slug: str, prefix: str) -> str | None:
+        """Find the latest versioned export_manifest.json under workflow packaging."""
+        versions = self._list_export_manifest_versions(project_slug, prefix)
+        if not versions:
+            return None
+        return versions[max(versions.keys())]
 
     def sync_workflow_artifacts(
         self,
@@ -205,27 +206,45 @@ class ArtifactService:
                 {},
             ),
             (
-                ArtifactType.CHATGPT_REVIEW,
-                "zip",
-                f"{prefix}08_chatgpt_review/chatgpt_review_package.zip",
-                None,
-                {},
-            ),
-            (
-                ArtifactType.CHATGPT_REVIEW,
+                ArtifactType.PACKAGING,
                 "json",
-                f"{prefix}08_chatgpt_review/CHATGPT_REVIEW_RESULT.schema.json",
+                f"{prefix}07_packaging/export_handoff_manifest.json",
                 None,
-                {},
+                export_summary or {},
             ),
         ]
 
-        manifest_rel = self._find_latest_export_manifest_path(project_slug, prefix)
-        if manifest_rel is not None:
+        versions_map = self._list_export_manifest_versions(project_slug, prefix)
+        for export_ver, manifest_rel in versions_map.items():
+            candidates.append(
+                (
+                    ArtifactType.CHATGPT_REVIEW,
+                    "zip",
+                    ReviewPackageGenerator.scoped_path(
+                        wf_id_str,
+                        ReviewPackageGenerator.PACKAGE_NAME,
+                        export_version=export_ver,
+                    ),
+                    None,
+                    {"export_version": export_ver},
+                )
+            )
+            candidates.append(
+                (
+                    ArtifactType.CHATGPT_REVIEW,
+                    "json",
+                    ReviewPackageGenerator.scoped_path(
+                        wf_id_str,
+                        ReviewPackageGenerator.SCHEMA_NAME,
+                        export_version=export_ver,
+                    ),
+                    None,
+                    {"export_version": export_ver},
+                )
+            )
             try:
                 manifest_raw = self._storage.read_file(project_slug, manifest_rel)
                 manifest_data = json.loads(manifest_raw.decode("utf-8"))
-                export_ver = manifest_data.get("export_version", 1)
                 card_ref = manifest_data.get("dataset_card_ref")
                 if isinstance(card_ref, str) and card_ref:
                     candidates.append(
@@ -397,11 +416,23 @@ class ArtifactService:
             "dataset_profile": dataset_profile,
         }
 
-    def get_workflow_exports(self, workflow_run_id: uuid.UUID) -> dict[str, Any]:
+    def get_workflow_exports(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        export_version: int | None = None,
+    ) -> dict[str, Any]:
         run, project = self._get_workflow_and_project(workflow_run_id)
         wf_id = str(run.id)
         prefix = workflow_artifact_prefix(wf_id)
-        manifest_rel = self._find_latest_export_manifest_path(project.slug, prefix)
+        versions_map = self._list_export_manifest_versions(project.slug, prefix)
+        available_versions = sorted(versions_map.keys())
+        target_version = (
+            export_version
+            if export_version is not None
+            else (available_versions[-1] if available_versions else 1)
+        )
+        manifest_rel = versions_map.get(target_version)
         manifest = (
             self._read_json_optional(project.slug, manifest_rel)
             if manifest_rel is not None
@@ -409,17 +440,23 @@ class ArtifactService:
         )
         review_envelope = self._read_json_optional(
             project.slug,
-            ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.RESULT_NAME),
+            ReviewPackageGenerator.scoped_path(
+                wf_id, ReviewPackageGenerator.RESULT_NAME, export_version=target_version
+            ),
         )
         acceptance_record = self._read_json_optional(
             project.slug,
-            ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.ACCEPTANCE_NAME),
+            ReviewPackageGenerator.scoped_path(
+                wf_id, ReviewPackageGenerator.ACCEPTANCE_NAME, export_version=target_version
+            ),
         )
         history: list[dict[str, Any]] = []
         try:
             raw_hist = self._storage.read_file(
                 project.slug,
-                ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.HISTORY_NAME),
+                ReviewPackageGenerator.scoped_path(
+                    wf_id, ReviewPackageGenerator.HISTORY_NAME, export_version=target_version
+                ),
             ).decode("utf-8")
             parsed = json.loads(raw_hist)
             if isinstance(parsed, list):
@@ -429,7 +466,9 @@ class ArtifactService:
 
         review_package_exists = False
         review_package_checksum: str | None = None
-        pkg_rel = ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.PACKAGE_NAME)
+        pkg_rel = ReviewPackageGenerator.scoped_path(
+            wf_id, ReviewPackageGenerator.PACKAGE_NAME, export_version=target_version
+        )
         try:
             pkg_bytes = self._storage.read_file(project.slug, pkg_rel)
             review_package_exists = True
@@ -441,6 +480,7 @@ class ArtifactService:
             acceptance_record is not None
             and review_envelope is not None
             and acceptance_record.get("review_result_id") == review_envelope.get("review_result_id")
+            and acceptance_record.get("export_version", target_version) == target_version
             and acceptance_record.get("confirm_operator_reviewed") is True
         ):
             review_state = "review_accepted"
@@ -458,8 +498,11 @@ class ArtifactService:
             "workflow_run_id": wf_id,
             "project_id": str(project.id),
             "status": run.status.value,
+            "export_version": target_version,
+            "available_export_versions": available_versions,
             "export_manifest": manifest,
             "review_package_exists": review_package_exists,
+            "review_package_path": pkg_rel if review_package_exists else None,
             "review_package_checksum": review_package_checksum,
             "review_state": review_state,
             "latest_review_result": review_envelope,
@@ -493,9 +536,12 @@ class ArtifactService:
             artifact_type=ArtifactType.CHATGPT_REVIEW,
             artifact_format="json",
             relative_path=ReviewPackageGenerator.scoped_path(
-                wf_id, ReviewPackageGenerator.RESULT_NAME
+                wf_id,
+                ReviewPackageGenerator.RESULT_NAME,
+                export_version=envelope.export_version,
             ),
             summary_metadata={
+                "export_version": envelope.export_version,
                 "review_result_id": envelope.review_result_id,
                 "review_state": envelope.review_state,
                 "verified_by_operator": False,
@@ -530,9 +576,12 @@ class ArtifactService:
             artifact_type=ArtifactType.CHATGPT_REVIEW,
             artifact_format="json",
             relative_path=ReviewPackageGenerator.scoped_path(
-                wf_id, ReviewPackageGenerator.ACCEPTANCE_NAME
+                wf_id,
+                ReviewPackageGenerator.ACCEPTANCE_NAME,
+                export_version=record.export_version,
             ),
             summary_metadata={
+                "export_version": record.export_version,
                 "acceptance_id": record.acceptance_id,
                 "review_result_id": record.review_result_id,
                 "operator_id": record.operator_id,

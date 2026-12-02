@@ -3,6 +3,7 @@
 import hashlib
 import importlib
 import json
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -11,6 +12,9 @@ from app.exporting.exceptions import ExportEngineError, ParquetUnavailableError
 from app.exporting.models import ExportedFileInfo
 from app.registries import DatasetSchemaDefinition, SchemaFieldSpec
 from app.storage import StorageService
+
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 
 def _load_pyarrow() -> tuple[Any, Any]:
@@ -89,10 +93,63 @@ def _verify_logical_arrow_type(pa: Any, arrow_type: Any, logical_type: str) -> b
     return True
 
 
+def _validate_numeric_representability(
+    val: Any, logical_type: str, key: str
+) -> None:
+    """Reject values that cannot be represented losslessly by the selected Arrow numeric type."""
+    if val is None:
+        return
+    if logical_type == "integer":
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ExportEngineError(
+                f"Field {key!r} declared as integer cannot encode {type(val).__name__} ({val!r})."
+            )
+        if val < _INT64_MIN or val > _INT64_MAX:
+            raise ExportEngineError(
+                f"Integer value {val} in field {key!r} exceeds lossless int64 bounds."
+            )
+    elif logical_type == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ExportEngineError(
+                f"Field {key!r} declared as number cannot encode {type(val).__name__} ({val!r})."
+            )
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ExportEngineError(f"Non-finite numeric value {val!r} in field {key!r}.")
+        if isinstance(val, int) and int(fval) != val:
+            raise ExportEngineError(
+                f"Integer value {val} in number field {key!r} loses precision in float64."
+            )
+
+
+def _values_logically_equal(expected: Any, actual: Any, logical_type: str) -> bool:
+    """Compare expected vs reconstructed value with strict bool/int/number semantics."""
+    if expected is None or actual is None:
+        return expected is None and actual is None
+    if logical_type == "boolean":
+        return isinstance(expected, bool) and isinstance(actual, bool) and expected is actual
+    if logical_type == "integer":
+        return (
+            not isinstance(expected, bool)
+            and not isinstance(actual, bool)
+            and isinstance(expected, int)
+            and isinstance(actual, int)
+            and expected == actual
+        )
+    if logical_type == "number":
+        if isinstance(expected, bool) or isinstance(actual, bool):
+            return False
+        if not isinstance(expected, (int, float)) or not isinstance(actual, (int, float)):
+            return False
+        return float(expected) == float(actual)
+    return _canonical_json(expected) == _canonical_json(actual)
+
+
 def _normalize_row(
     record: dict[str, Any],
     all_keys: list[str],
     json_encoded_fields: set[str],
+    logical_types: Mapping[str, str],
 ) -> dict[str, Any]:
     row: dict[str, Any] = {}
     for key in all_keys:
@@ -102,6 +159,7 @@ def _normalize_row(
         elif key in json_encoded_fields:
             row[key] = _canonical_json(val)
         else:
+            _validate_numeric_representability(val, logical_types[key], key)
             row[key] = val
     return row
 
@@ -170,7 +228,9 @@ class ParquetExporter:
         }
         arrow_schema = pa.schema(pa_fields, metadata=schema_metadata)
 
-        normalized_rows = [_normalize_row(r, all_keys, json_encoded_fields) for r in records]
+        normalized_rows = [
+            _normalize_row(r, all_keys, json_encoded_fields, logical_types) for r in records
+        ]
         try:
             table = pa.Table.from_pylist(normalized_rows, schema=arrow_schema)
         except Exception as exc:
@@ -214,22 +274,18 @@ class ParquetExporter:
         raw_meta = read_table.schema.metadata or {}
         encoded_cols = set(json.loads(raw_meta.get(b"adb_json_fields", b"[]").decode("utf-8")))
         reconstructed_raw = read_table.to_pylist()
-        reconstructed: list[dict[str, Any]] = []
-        for row in reconstructed_raw:
-            decoded: dict[str, Any] = {}
+        for idx, (orig, row) in enumerate(zip(records, reconstructed_raw, strict=True)):
             for key in all_keys:
-                val = row.get(key)
-                if val is not None and key in encoded_cols:
-                    decoded[key] = json.loads(val)
-                else:
-                    decoded[key] = val
-            reconstructed.append(decoded)
-
-        expected_comparable = [{k: r.get(k) for k in all_keys} for r in records]
-        if _canonical_json(reconstructed) != _canonical_json(expected_comparable):
-            raise ExportEngineError(
-                f"Parquet round-trip logical value mismatch for {relative_path}"
-            )
+                expected_val = orig.get(key)
+                actual_val = row.get(key)
+                if actual_val is not None and key in encoded_cols:
+                    actual_val = json.loads(actual_val)
+                comp_type = "json" if key in encoded_cols else logical_types[key]
+                if not _values_logically_equal(expected_val, actual_val, comp_type):
+                    raise ExportEngineError(
+                        f"Parquet round-trip value mismatch at row {idx} field {key!r}: "
+                        f"expected={expected_val!r}, actual={actual_val!r}"
+                    )
 
         return ExportedFileInfo(
             relative_path=meta.relative_path,
