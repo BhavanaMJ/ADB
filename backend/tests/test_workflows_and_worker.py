@@ -1255,3 +1255,256 @@ async def test_serialized_recovery_ownership_crash_boundaries_and_expired_start(
             )
         ).fetchone()
         assert gen_after_e == gen_before_e
+
+
+async def test_stale_recovery_fencing_authoritative_cancellation_and_startup_lease_extension(
+    tmp_path: Path,
+) -> None:
+    """Deterministic tests for stale recovery fencing, live cancellation, and startup renewal."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    from worker.runner import (
+        FencedCheckpointSaver,
+        advance_fencing_generation,
+        get_fencing_generation,
+    )
+
+    db_url = f"sqlite:///{tmp_path / 'final_hardening.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = tmp_path / "final_hardening_ckpt.sqlite"
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    base_settings = Settings()
+    settings = Settings(
+        adb_workspace_root=base_settings.adb_workspace_root,
+        projects_dir=str(projects_dir),
+        database_url=db_url,
+        default_local_model="llama3.1:8b",
+    )
+
+    with session_factory() as db:
+        proj_svc = ProjectService(db=db, storage=StorageService(LocalStorage(projects_dir)))
+        proj = proj_svc.create_project(ProjectCreateRequest(name="Hardening", category="qa"))
+        spec = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="HardeningQA",
+                dataset_type="qa-pairs",
+                description="Final hardening",
+                target_size=1,
+            ),
+        )
+        repo = WorkflowRepository(db)
+        run1 = repo.create_workflow_run(project_id=proj.id, specification_id=spec.id)
+        run1.status = WorkflowStatus.RUNNING
+        run1.worker_id = "dead-1"
+        run1.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+
+        run2 = repo.create_workflow_run(project_id=proj.id, specification_id=spec.id)
+        run2.status = WorkflowStatus.RUNNING
+        run2.worker_id = "dead-2"
+        run2.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+
+        run3 = repo.create_workflow_run(project_id=proj.id, specification_id=spec.id)
+        run3.status = WorkflowStatus.RUNNING
+        run3.worker_id = "dead-3"
+        run3.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+
+        run4 = repo.create_workflow_run(project_id=proj.id, specification_id=spec.id)
+        db.commit()
+        id1, id2, id3, id4 = run1.id, run2.id, run3.id, run4.id
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        for wid in (id1, id2, id3):
+            g = await advance_fencing_generation(raw_saver, str(wid))
+            cp = empty_checkpoint()
+            cp["id"] = f"cp-{wid}"
+            await FencedCheckpointSaver(raw_saver, expected_generation=g).aput(
+                {"configurable": {"thread_id": str(wid), "checkpoint_ns": ""}},
+                cp,
+                {"source": "loop", "step": 1, "parents": {}},
+                {},
+            )
+
+    # 1a. Stale recovery worker A pauses after claim_for_recovery; B recovers; C starts.
+    worker_a = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="rec-a",
+        lease_duration_seconds=30.0,
+    )
+    worker_b = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="rec-b",
+        lease_duration_seconds=30.0,
+    )
+    worker_c = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="exec-c",
+        lease_duration_seconds=30.0,
+    )
+
+    entered_a = asyncio.Event()
+    release_a = asyncio.Event()
+
+    async def pause_a_before_gen() -> None:
+        entered_a.set()
+        await release_a.wait()
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        task_a = asyncio.create_task(
+            worker_a.recover_candidate(
+                raw_saver,
+                workflow_run_id=id1,
+                expected_status=WorkflowStatus.RUNNING,
+                expected_worker_id="dead-1",
+                before_advance_generation=pause_a_before_gen,
+            )
+        )
+        await asyncio.wait_for(entered_a.wait(), timeout=2.0)
+
+        # Expire A's recovery lease; B recovers id1; C claims & advances generation
+        with session_factory() as db:
+            w = WorkflowRepository(db).get_by_id(id1)
+            assert w is not None
+            w.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+
+        assert await worker_b.recover_candidate(
+            raw_saver,
+            workflow_run_id=id1,
+            expected_status=WorkflowStatus.RECOVERING,
+            expected_worker_id="rec-a",
+        )
+        assert worker_c.claim_next_pending() == id1
+        gen_c = await advance_fencing_generation(raw_saver, str(id1))
+
+        # Resume stale A -> must NOT advance generation or invalidate C
+        release_a.set()
+        assert await task_a is False
+        assert await get_fencing_generation(raw_saver, str(id1)) == gen_c
+
+        cp_c = empty_checkpoint()
+        cp_c["id"] = "cp-c-valid"
+        await FencedCheckpointSaver(raw_saver, expected_generation=gen_c).aput(
+            {"configurable": {"thread_id": str(id1), "checkpoint_ns": ""}},
+            cp_c,
+            {"source": "loop", "step": 2, "parents": {}},
+            {},
+        )
+
+    # 1b. Stale recovery worker A pauses after advancing generation, before finalize_recovery
+    entered_fin = asyncio.Event()
+    release_fin = asyncio.Event()
+
+    async def pause_a_before_fin() -> None:
+        entered_fin.set()
+        await release_fin.wait()
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        task_a2 = asyncio.create_task(
+            worker_a.recover_candidate(
+                raw_saver,
+                workflow_run_id=id2,
+                expected_status=WorkflowStatus.RUNNING,
+                expected_worker_id="dead-2",
+                before_finalize_recovery=pause_a_before_fin,
+            )
+        )
+        await asyncio.wait_for(entered_fin.wait(), timeout=2.0)
+
+        with session_factory() as db:
+            w2 = WorkflowRepository(db).get_by_id(id2)
+            assert w2 is not None
+            w2.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+
+        assert await worker_b.recover_candidate(
+            raw_saver,
+            workflow_run_id=id2,
+            expected_status=WorkflowStatus.RECOVERING,
+            expected_worker_id="rec-a",
+        )
+        assert worker_c.claim_next_pending() == id2
+        gen_c2 = await advance_fencing_generation(raw_saver, str(id2))
+
+        release_fin.set()
+        assert await task_a2 is False
+        assert await get_fencing_generation(raw_saver, str(id2)) == gen_c2
+
+    # 2. Cancellation arriving after initial snapshot & before finalize_recovery -> CANCELLED
+    async def cancel_mid_recovery() -> None:
+        with session_factory() as db:
+            w3 = WorkflowRepository(db).get_by_id(id3)
+            assert w3 is not None
+            w3.cancellation_requested = True
+            db.commit()
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        assert await worker_b.recover_candidate(
+            raw_saver,
+            workflow_run_id=id3,
+            expected_status=WorkflowStatus.RUNNING,
+            expected_worker_id="dead-3",
+            cancellation_requested=False,
+            before_finalize_recovery=cancel_mid_recovery,
+        )
+
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        w3_final = repo.get_by_id(id3)
+        assert w3_final is not None
+        assert w3_final.status == WorkflowStatus.CANCELLED
+        assert w3_final.completed_at is not None
+        assert any(
+            "cancelled during recovery" in e.message.lower() for e in repo.list_events(id3)
+        )
+
+    # 3. Execution-start validation extends a nearly expired lease and blocks expired/mismatched
+    exec_worker = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        worker_id="exec-renew",
+        lease_duration_seconds=30.0,
+    )
+    assert exec_worker.claim_next_pending() == id4
+    nearly_expired = datetime.now(timezone.utc) + timedelta(seconds=0.1)
+    with session_factory() as db:
+        w4 = WorkflowRepository(db).get_by_id(id4)
+        assert w4 is not None
+        w4.lease_expires_at = nearly_expired
+        db.commit()
+
+    # Mismatched worker cannot renew
+    with session_factory() as db:
+        assert (
+            WorkflowRepository(db).verify_and_touch_ownership(
+                id4, worker_id="wrong-worker", lease_seconds=30.0
+            )
+            is False
+        )
+
+    # Valid nearly-expired execution starts, extends lease, and completes
+    await exec_worker.execute_workflow_run(id4, already_claimed=True)
+    with session_factory() as db:
+        w4_done = WorkflowRepository(db).get_by_id(id4)
+        assert w4_done is not None
+        assert w4_done.status in (
+            WorkflowStatus.COMPLETED,
+            WorkflowStatus.COMPLETED_WITH_WARNINGS,
+        )

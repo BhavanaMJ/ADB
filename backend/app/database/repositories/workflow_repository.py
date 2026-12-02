@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.database.models.agent_run import AgentRun
@@ -153,21 +153,43 @@ class WorkflowRepository:
         new_status: WorkflowStatus,
         error_message: str | None = None,
         now: datetime | None = None,
-    ) -> bool:
-        """Finalize a RECOVERING workflow only if this recovery worker owns an active lease."""
+    ) -> WorkflowStatus | None:
+        """Atomically finalize a RECOVERING workflow, honoring live cancellation_requested."""
         current = now or datetime.now(timezone.utc)
         run = self.get_by_id(workflow_run_id)
         if run is None:
-            return False
+            return None
 
-        errors = list(run.errors)
-        if error_message:
-            errors.append(error_message)
-
-        completed_at = (
-            current
-            if new_status in (WorkflowStatus.FAILED, WorkflowStatus.CANCELLED)
-            else None
+        effective_status = case(
+            (
+                WorkflowRun.cancellation_requested.is_(True),
+                literal(WorkflowStatus.CANCELLED.name),
+            ),
+            else_=literal(new_status.name),
+        )
+        effective_completed_at = case(
+            (
+                or_(
+                    WorkflowRun.cancellation_requested.is_(True),
+                    literal(new_status in (WorkflowStatus.FAILED, WorkflowStatus.CANCELLED)),
+                ),
+                current,
+            ),
+            else_=None,
+        )
+        effective_errors = (
+            case(
+                (
+                    WorkflowRun.cancellation_requested.is_(True),
+                    literal(list(run.errors), type_=WorkflowRun.errors.type),
+                ),
+                else_=literal(
+                    list(run.errors) + [error_message],
+                    type_=WorkflowRun.errors.type,
+                ),
+            )
+            if error_message
+            else WorkflowRun.errors
         )
         stmt = (
             update(WorkflowRun)
@@ -179,21 +201,22 @@ class WorkflowRepository:
                 WorkflowRun.lease_expires_at > current,
             )
             .values(
-                status=new_status,
+                status=effective_status,
                 worker_id=None,
                 lease_expires_at=None,
                 heartbeat_at=None,
-                errors=errors,
-                completed_at=completed_at,
+                errors=effective_errors,
+                completed_at=effective_completed_at,
                 updated_at=current,
             )
         )
         result = self._db.execute(stmt)
         if result.rowcount != 1:  # type: ignore[attr-defined]
             self._db.rollback()
-            return False
+            return None
         self._db.flush()
-        return True
+        self._db.refresh(run)
+        return run.status
 
     def claim_pending_workflow(
         self,
@@ -414,9 +437,14 @@ class WorkflowRepository:
         workflow_run_id: uuid.UUID,
         *,
         worker_id: str,
+        lease_seconds: float | None = None,
     ) -> bool:
-        """Acquire SQLite write lock and verify worker owns a valid RUNNING lease."""
+        """Atomically verify active lease ownership and optionally extend lease_expires_at."""
         now = datetime.now(timezone.utc)
+        values: dict[str, Any] = {"heartbeat_at": now, "updated_at": now}
+        if lease_seconds is not None:
+            values["lease_expires_at"] = now + timedelta(seconds=lease_seconds)
+
         stmt = (
             update(WorkflowRun)
             .where(
@@ -426,7 +454,7 @@ class WorkflowRepository:
                 WorkflowRun.lease_expires_at.is_not(None),
                 WorkflowRun.lease_expires_at > now,
             )
-            .values(heartbeat_at=now, updated_at=now)
+            .values(**values)
         )
         result = self._db.execute(stmt)
         if result.rowcount != 1:  # type: ignore[attr-defined]

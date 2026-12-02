@@ -56,6 +56,64 @@ async def ensure_fence_table(saver: AsyncSqliteSaver) -> None:
         await saver.conn.commit()
 
 
+async def get_fencing_generation(saver: AsyncSqliteSaver, thread_id: str) -> int | None:
+    """Read the current fencing generation for a workflow thread, or None if unset."""
+    await ensure_fence_table(saver)
+    async with saver.lock:
+        cursor = await saver.conn.execute(
+            "SELECT generation FROM workflow_fences WHERE thread_id = ?",
+            (thread_id,),
+        )
+        row = await cursor.fetchone()
+    return int(row[0]) if row is not None else None
+
+
+async def compare_and_advance_fencing_generation(
+    saver: AsyncSqliteSaver,
+    thread_id: str,
+    *,
+    expected_generation: int | None,
+) -> int:
+    """Atomically advance generation only if it still equals expected_generation."""
+    await ensure_fence_table(saver)
+    async with saver.lock:
+        await saver.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if expected_generation is None:
+                cursor = await saver.conn.execute(
+                    """
+                    INSERT INTO workflow_fences (thread_id, generation)
+                    VALUES (?, 1)
+                    ON CONFLICT(thread_id) DO NOTHING
+                    RETURNING generation
+                    """,
+                    (thread_id,),
+                )
+            else:
+                cursor = await saver.conn.execute(
+                    """
+                    UPDATE workflow_fences
+                    SET generation = generation + 1
+                    WHERE thread_id = ? AND generation = ?
+                    RETURNING generation
+                    """,
+                    (thread_id, expected_generation),
+                )
+            row = await cursor.fetchone()
+            if row is None:
+                await saver.conn.rollback()
+                raise LeaseLostError(
+                    f"Stale recovery fencing generation for thread_id={thread_id!r}: "
+                    f"expected={expected_generation}"
+                )
+            await saver.conn.commit()
+        except Exception:
+            with suppress(Exception):
+                await saver.conn.rollback()
+            raise
+    return int(row[0])
+
+
 async def advance_fencing_generation(saver: AsyncSqliteSaver, thread_id: str) -> int:
     """Atomically increment and return the fencing generation for a workflow thread."""
     await ensure_fence_table(saver)
@@ -332,12 +390,19 @@ class WorkflowWorker:
         workflow_run_id: uuid.UUID,
         expected_status: WorkflowStatus,
         expected_worker_id: str | None,
-        cancellation_requested: bool,
-        current_stage: str | None,
+        cancellation_requested: bool = False,
+        current_stage: str | None = None,
+        before_claim_recovery: Callable[[], Awaitable[None]] | None = None,
         before_advance_generation: Callable[[], Awaitable[None]] | None = None,
         before_finalize_recovery: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
-        """Atomically claim recovery ownership, revoke old generation, and finalize."""
+        """Capture generation, claim recovery, compare-and-advance, and atomically finalize."""
+        del cancellation_requested  # Authoritative live cancellation is enforced in SQLite.
+        expected_gen = await get_fencing_generation(checkpointer, str(workflow_run_id))
+
+        if before_claim_recovery is not None:
+            await before_claim_recovery()
+
         with self._session_factory() as db:
             repo = WorkflowRepository(db)
             claimed = repo.claim_for_recovery(
@@ -360,51 +425,65 @@ class WorkflowWorker:
         if before_advance_generation is not None:
             await before_advance_generation()
 
-        # Only the holder of recovery ownership may advance the fencing generation.
-        await advance_fencing_generation(checkpointer, str(workflow_run_id))
+        # Compare-and-advance prevents a stale recovery lease from invalidating a newer owner.
+        try:
+            await compare_and_advance_fencing_generation(
+                checkpointer,
+                str(workflow_run_id),
+                expected_generation=expected_gen,
+            )
+        except LeaseLostError:
+            logger.warning(
+                "Aborted stale recovery generation advance workflow_run_id=%s worker_id=%s",
+                workflow_run_id,
+                self._worker_id,
+            )
+            return False
 
         if before_finalize_recovery is not None:
             await before_finalize_recovery()
 
-        if cancellation_requested:
-            target_status = WorkflowStatus.CANCELLED
+        config = {"configurable": {"thread_id": str(workflow_run_id)}}
+        ckpt = await checkpointer.aget_tuple(config)  # type: ignore[arg-type]
+        if ckpt is not None:
+            proposed_status = WorkflowStatus.PENDING
             error_msg = None
-            event_type = "status_changed"
-            event_msg = "Expired interrupted workflow cancelled on startup recovery"
         else:
-            config = {"configurable": {"thread_id": str(workflow_run_id)}}
-            ckpt = await checkpointer.aget_tuple(config)  # type: ignore[arg-type]
-            if ckpt is not None:
-                target_status = WorkflowStatus.PENDING
-                error_msg = None
+            proposed_status = WorkflowStatus.FAILED
+            error_msg = "Workflow lease expired before a persistent checkpoint was saved"
+
+        with self._session_factory() as fin_db:
+            fin_repo = WorkflowRepository(fin_db)
+            actual_status = fin_repo.finalize_recovery(
+                workflow_run_id,
+                recovery_worker_id=self._worker_id,
+                new_status=proposed_status,
+                error_message=error_msg,
+            )
+            if actual_status is None:
+                return False
+
+            if actual_status == WorkflowStatus.CANCELLED:
+                event_type = "status_changed"
+                event_msg = "Workflow cancelled during recovery finalization"
+            elif actual_status == WorkflowStatus.PENDING:
                 event_type = "recovery_queued"
                 event_msg = (
                     f"Expired workflow (previous owner={expected_worker_id}) "
                     "recovered from checkpoint and re-queued as pending"
                 )
             else:
-                target_status = WorkflowStatus.FAILED
-                error_msg = "Workflow lease expired before a persistent checkpoint was saved"
                 event_type = "error"
                 event_msg = "Expired workflow marked failed: no recoverable checkpoint"
 
-        with self._session_factory() as fin_db:
-            fin_repo = WorkflowRepository(fin_db)
-            finalized = fin_repo.finalize_recovery(
-                workflow_run_id,
-                recovery_worker_id=self._worker_id,
-                new_status=target_status,
-                error_message=error_msg,
+            fin_repo.add_event(
+                workflow_run_id=workflow_run_id,
+                event_type=event_type,
+                stage=current_stage,
+                message=event_msg,
             )
-            if finalized:
-                fin_repo.add_event(
-                    workflow_run_id=workflow_run_id,
-                    event_type=event_type,
-                    stage=current_stage,
-                    message=event_msg,
-                )
-                fin_db.commit()
-            return finalized
+            fin_db.commit()
+            return True
 
     async def recover_on_startup(self) -> None:
         """Acquire recovery ownership before revoking generations or reclaiming workflows."""
@@ -672,6 +751,7 @@ class WorkflowWorker:
             elif not repo.verify_and_touch_ownership(
                 workflow_run_id,
                 worker_id=self._worker_id,
+                lease_seconds=self._lease_duration,
             ):
                 logger.warning(
                     "Aborted execution start: invalid or expired lease "
