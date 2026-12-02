@@ -97,14 +97,42 @@ class _ReservationRenewer:
         self._ttl = ttl_seconds
         self._interval = max(0.02, ttl_seconds / 3.0)
         self._stop = threading.Event()
+        self._state_lock = threading.Lock()
+        self._failure: ExportEngineError | None = None
+        self._started = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self) -> None:
+        with self._state_lock:
+            self._started = True
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=2.0)
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+            if self._thread.is_alive():
+                with self._state_lock:
+                    if self._failure is None:
+                        self._failure = ExportEngineError(
+                            "Reservation lease renewer failed to stop cleanly for "
+                            f"{self._res_rel!r}."
+                        )
+
+    def _record_failure(self, exc: ExportEngineError) -> None:
+        with self._state_lock:
+            if self._failure is None:
+                self._failure = exc
+
+    def check_health(self) -> None:
+        """Raise ExportEngineError if lease renewal failed, lost ownership, or died."""
+        with self._state_lock:
+            if self._failure is not None:
+                raise self._failure
+            if self._started and not self._stop.is_set() and not self._thread.is_alive():
+                raise ExportEngineError(
+                    f"Reservation lease renewal thread stopped unexpectedly for {self._res_rel!r}."
+                )
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
@@ -114,22 +142,42 @@ class _ReservationRenewer:
                     project_slug=self._project_slug,
                     lock_rel_path=self._lock_rel,
                 ):
+                    if self._stop.is_set():
+                        return
                     raw = self._storage.read_file(self._project_slug, self._res_rel).decode(
                         "utf-8"
                     )
                     data = json.loads(raw)
                     if data.get("owner") != self._owner:
+                        self._record_failure(
+                            ExportConflictError(
+                                f"Reservation ownership lost for {self._res_rel!r}: "
+                                f"expected {self._owner!r}, found {data.get('owner')!r}."
+                            )
+                        )
                         return
                     now = datetime.now(timezone.utc)
                     data["expires_at"] = (now + timedelta(seconds=self._ttl)).isoformat()
                     data["heartbeat_at"] = now.isoformat()
+                    if self._stop.is_set():
+                        return
                     write_bytes_atomic(
                         storage=self._storage,
                         project_slug=self._project_slug,
                         relative_path=self._res_rel,
                         data=json.dumps(data).encode("utf-8"),
                     )
-            except Exception:
+            except Exception as exc:
+                if self._stop.is_set():
+                    return
+                wrapped = (
+                    exc
+                    if isinstance(exc, ExportEngineError)
+                    else ExportEngineError(
+                        f"Reservation lease renewal failed for {self._res_rel!r}: {exc}"
+                    )
+                )
+                self._record_failure(wrapped)
                 return
 
 
@@ -525,6 +573,15 @@ class ExportService:
             if after_reserve_hook is not None:
                 after_reserve_hook(target_version)
 
+            self._verify_lease_health_and_ownership(
+                renewer=renewer,
+                storage=storage,
+                project_slug=project_slug,
+                res_rel=reservation_rel,
+                lock_rel=lock_rel,
+                owner_token=owner_token,
+            )
+
             card_markdown = self._cards.render(
                 dataset_name=dataset_name,
                 description=description,
@@ -547,6 +604,14 @@ class ExportService:
             )
 
             if ExportFormat.JSONL in requested_formats:
+                self._verify_lease_health_and_ownership(
+                    renewer=renewer,
+                    storage=storage,
+                    project_slug=project_slug,
+                    res_rel=reservation_rel,
+                    lock_rel=lock_rel,
+                    owner_token=owner_token,
+                )
                 jsonl_files = self._jsonl.export_with_splits(
                     storage=storage,
                     project_slug=project_slug,
@@ -558,6 +623,14 @@ class ExportService:
                 exported_files.extend(jsonl_files)
 
             if ExportFormat.PARQUET in requested_formats:
+                self._verify_lease_health_and_ownership(
+                    renewer=renewer,
+                    storage=storage,
+                    project_slug=project_slug,
+                    res_rel=reservation_rel,
+                    lock_rel=lock_rel,
+                    owner_token=owner_token,
+                )
                 parquet_files = self._parquet.export_with_splits(
                     storage=storage,
                     project_slug=project_slug,
@@ -570,6 +643,14 @@ class ExportService:
                 exported_files.extend(parquet_files)
 
             if ExportFormat.HUGGINGFACE in requested_formats:
+                self._verify_lease_health_and_ownership(
+                    renewer=renewer,
+                    storage=storage,
+                    project_slug=project_slug,
+                    res_rel=reservation_rel,
+                    lock_rel=lock_rel,
+                    owner_token=owner_token,
+                )
                 hf_files = self._hf.export_directory(
                     storage=storage,
                     project_slug=project_slug,
@@ -629,6 +710,15 @@ class ExportService:
                 release_ready=False,
             )
 
+            self._verify_lease_health_and_ownership(
+                renewer=renewer,
+                storage=storage,
+                project_slug=project_slug,
+                res_rel=reservation_rel,
+                lock_rel=lock_rel,
+                owner_token=owner_token,
+            )
+
             manifest_rel = f"{version_dir}/export_manifest.json"
             manifest_bytes = json.dumps(
                 manifest.model_dump(mode="json"), indent=2, ensure_ascii=False
@@ -653,6 +743,14 @@ class ExportService:
             review_pkg_path: str | None = None
             review_pkg_checksum: str | None = None
             if include_review_package:
+                self._verify_lease_health_and_ownership(
+                    renewer=renewer,
+                    storage=storage,
+                    project_slug=project_slug,
+                    res_rel=reservation_rel,
+                    lock_rel=lock_rel,
+                    owner_token=owner_token,
+                )
                 pkg_manifest = self._review.generate(
                     storage=storage,
                     project_slug=project_slug,
@@ -681,6 +779,14 @@ class ExportService:
                 review_pkg_path = pkg_manifest.package_path
                 review_pkg_checksum = pkg_manifest.package_sha256
 
+            self._verify_lease_health_and_ownership(
+                renewer=renewer,
+                storage=storage,
+                project_slug=project_slug,
+                res_rel=reservation_rel,
+                lock_rel=lock_rel,
+                owner_token=owner_token,
+            )
             return ExportResult(
                 export_version=target_version,
                 manifest_path=manifest_rel,
@@ -714,6 +820,28 @@ class ExportService:
                 lock_rel=lock_rel,
                 owner_token=owner_token,
             )
+
+    @classmethod
+    def _verify_lease_health_and_ownership(
+        cls,
+        *,
+        renewer: _ReservationRenewer,
+        storage: StorageService,
+        project_slug: str,
+        res_rel: str,
+        lock_rel: str,
+        owner_token: str,
+    ) -> None:
+        """Fail closed if lease renewal failed, renewer died, or ownership was lost."""
+        renewer.check_health()
+        with atomic_version_lock(
+            storage=storage, project_slug=project_slug, lock_rel_path=lock_rel
+        ):
+            if not cls._is_reservation_owner(storage, project_slug, res_rel, owner_token):
+                raise ExportConflictError(
+                    f"Export reservation {res_rel!r} is no longer owned by {owner_token!r}."
+                )
+        renewer.check_health()
 
     @staticmethod
     def _is_reservation_owner(

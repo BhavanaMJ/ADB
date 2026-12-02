@@ -1553,3 +1553,358 @@ def test_idempotent_late_review_package_generation_and_integrity(tmp_path: Path)
         / "late-rev"
         / f"workflows/{wf_missing}/07_packaging/v1/08_chatgpt_review/chatgpt_review_package.zip"
     ).exists()
+
+
+def test_lease_renewal_failure_fencing_and_newer_owner_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Renewer failures, unexpected death, and ownership loss abort exports safely."""
+    import threading
+    import time
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+
+    from app.exporting import _immutable as imm_mod
+    from app.exporting import export_service as svc_mod
+    from app.exporting._immutable import atomic_version_lock, write_bytes_atomic
+    from app.exporting.export_service import ExportService, _ReservationRenewer
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("health-proj")
+    schema = SchemaRegistry(Settings().resolved_schemas_dir).load_schema("qa-pairs")
+    records = _sample_records()
+
+    # 1. Renewal lock timeout -> check_health() raises ExportEngineError
+    res_rel_1 = "workflows/wf-timeout/07_packaging/.v1.reservation"
+    lock_rel_1 = "workflows/wf-timeout/07_packaging/.v1.lease.lock"
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="health-proj",
+        relative_path=res_rel_1,
+        data=json.dumps(
+            {
+                "owner": "owner-1",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+
+    @contextmanager
+    def _timeout_lock(**kwargs: object) -> Iterator[None]:
+        raise ExportEngineError("Timed out waiting for atomic reservation lock")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(svc_mod, "atomic_version_lock", _timeout_lock)
+    renewer_1 = _ReservationRenewer(
+        storage=storage,
+        project_slug="health-proj",
+        res_rel=res_rel_1,
+        lock_rel=lock_rel_1,
+        owner_token="owner-1",
+        ttl_seconds=0.15,
+    )
+    renewer_1.start()
+    time.sleep(0.12)
+    with pytest.raises(ExportEngineError, match="Timed out waiting"):
+        renewer_1.check_health()
+    renewer_1.stop()
+    monkeypatch.setattr(svc_mod, "atomic_version_lock", atomic_version_lock)
+
+    # 2. Reservation file read failure -> check_health() raises ExportEngineError
+    res_rel_2 = "workflows/wf-readfail/07_packaging/.v1.reservation"
+    lock_rel_2 = "workflows/wf-readfail/07_packaging/.v1.lease.lock"
+    # Intentionally do NOT create res_rel_2 so read_file fails
+    renewer_2 = _ReservationRenewer(
+        storage=storage,
+        project_slug="health-proj",
+        res_rel=res_rel_2,
+        lock_rel=lock_rel_2,
+        owner_token="owner-2",
+        ttl_seconds=0.15,
+    )
+    renewer_2.start()
+    time.sleep(0.12)
+    with pytest.raises(ExportEngineError, match="Reservation lease renewal failed"):
+        renewer_2.check_health()
+    renewer_2.stop()
+
+    # 3. Reservation ownership changing while active -> check_health() raises ExportConflictError
+    res_rel_3 = "workflows/wf-stolen/07_packaging/.v1.reservation"
+    lock_rel_3 = "workflows/wf-stolen/07_packaging/.v1.lease.lock"
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="health-proj",
+        relative_path=res_rel_3,
+        data=json.dumps(
+            {
+                "owner": "new-owner",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+    renewer_3 = _ReservationRenewer(
+        storage=storage,
+        project_slug="health-proj",
+        res_rel=res_rel_3,
+        lock_rel=lock_rel_3,
+        owner_token="owner-3",
+        ttl_seconds=0.15,
+    )
+    renewer_3.start()
+    time.sleep(0.12)
+    with pytest.raises(ExportConflictError, match="ownership lost"):
+        renewer_3.check_health()
+    renewer_3.stop()
+
+    # 4. Renewal thread stopping unexpectedly -> check_health() raises ExportEngineError
+    renewer_4 = _ReservationRenewer(
+        storage=storage,
+        project_slug="health-proj",
+        res_rel=res_rel_1,
+        lock_rel=lock_rel_1,
+        owner_token="owner-1",
+        ttl_seconds=5.0,
+    )
+    renewer_4._started = True
+    renewer_4._thread = threading.Thread(target=lambda: None)
+    renewer_4._thread.start()
+    renewer_4._thread.join(timeout=2.0)
+    with pytest.raises(ExportEngineError, match="stopped unexpectedly"):
+        renewer_4.check_health()
+
+    # 5 & 6. Export aborts on lease health failure AND newer owner's completed files survive
+    svc = ExportService()
+    wf_abort = "wf-abort-lease"
+    res_disk = projects_dir / "health-proj" / f"workflows/{wf_abort}/07_packaging/.v1.reservation"
+    newer_manifest = (
+        projects_dir / "health-proj" / f"workflows/{wf_abort}/07_packaging/v1/export_manifest.json"
+    )
+
+    def _steal_reservation_and_complete(_ver: int) -> None:
+        res_disk.write_text(
+            json.dumps(
+                {
+                    "owner": "newer-owner",
+                    "content_digest": "other",
+                    "expires_at": (
+                        datetime.now(timezone.utc) + timedelta(minutes=5)
+                    ).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        newer_manifest.parent.mkdir(parents=True, exist_ok=True)
+        newer_manifest.write_text('{"export_version": 1, "owner": "newer"}', encoding="utf-8")
+        time.sleep(0.12)  # allow renewer tick to observe ownership loss
+
+    with pytest.raises(ExportEngineError):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="health-proj",
+            workflow_id=wf_abort,
+            dataset_name="AbortDS",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=records,  # type: ignore[arg-type]
+            include_review_package=False,
+            reservation_ttl_seconds=0.15,
+            after_reserve_hook=_steal_reservation_and_complete,
+        )
+
+    assert newer_manifest.exists()
+    assert json.loads(newer_manifest.read_text(encoding="utf-8"))["owner"] == "newer"
+    assert json.loads(res_disk.read_text(encoding="utf-8"))["owner"] == "newer-owner"
+    _ = imm_mod
+
+
+def test_atomic_version_lock_crash_recovery_and_owner_fencing(tmp_path: Path) -> None:
+    """Stale locks recover atomically; live locks and newer owners are never violated."""
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    from app.exporting._immutable import atomic_version_lock, write_bytes_atomic
+    from app.exporting.export_service import ExportService
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("lock-proj")
+
+    # 1 & 2. Simulated crashed process leaving a stale lock -> recovered & cleaned up
+    stale_lock_rel = "workflows/wf-1/07_packaging/.v1.lease.lock"
+    stale_lock_disk = projects_dir / "lock-proj" / stale_lock_rel
+    stale_lock_disk.parent.mkdir(parents=True, exist_ok=True)
+    stale_lock_disk.write_text(
+        json.dumps(
+            {
+                "owner": "crashed-proc",
+                "pid": 999999,
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with atomic_version_lock(
+        storage=storage,
+        project_slug="lock-proj",
+        lock_rel_path=stale_lock_rel,
+        timeout_seconds=1.0,
+        stale_after_seconds=10.0,
+    ):
+        lock_data = json.loads(stale_lock_disk.read_text(encoding="utf-8"))
+        assert lock_data["owner"] != "crashed-proc"
+    assert not stale_lock_disk.exists()
+
+    # 3. Two threads racing to recover one stale lock -> exactly one wins
+    race_lock_rel = "workflows/wf-race/07_packaging/.v1.lease.lock"
+    race_lock_disk = projects_dir / "lock-proj" / race_lock_rel
+    race_lock_disk.parent.mkdir(parents=True, exist_ok=True)
+    race_lock_disk.write_text(
+        json.dumps(
+            {
+                "owner": "crashed-race",
+                "pid": 999998,
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    barrier = threading.Barrier(2)
+    wins: list[str] = []
+    failures: list[str] = []
+
+    def _race(tag: str) -> None:
+        barrier.wait(timeout=2.0)
+        try:
+            with atomic_version_lock(
+                storage=storage,
+                project_slug="lock-proj",
+                lock_rel_path=race_lock_rel,
+                timeout_seconds=0.12,
+                stale_after_seconds=10.0,
+            ):
+                wins.append(tag)
+                time.sleep(0.25)
+        except ExportEngineError:
+            failures.append(tag)
+
+    t1 = threading.Thread(target=_race, args=("a",))
+    t2 = threading.Thread(target=_race, args=("b",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert len(wins) == 1
+    assert len(failures) == 1
+
+    # 4. Live lock is never reclaimed
+    live_lock_rel = "workflows/wf-live/07_packaging/.v1.lease.lock"
+    live_lock_disk = projects_dir / "lock-proj" / live_lock_rel
+    live_lock_disk.parent.mkdir(parents=True, exist_ok=True)
+    live_lock_disk.write_text(
+        json.dumps(
+            {
+                "owner": "live-owner",
+                "pid": 12345,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (
+        pytest.raises(ExportEngineError, match="active owner='live-owner'"),
+        atomic_version_lock(
+            storage=storage,
+            project_slug="lock-proj",
+            lock_rel_path=live_lock_rel,
+            timeout_seconds=0.08,
+            stale_after_seconds=10.0,
+        ),
+    ):
+        pass
+    assert live_lock_disk.exists()
+    assert json.loads(live_lock_disk.read_text(encoding="utf-8"))["owner"] == "live-owner"
+
+    # 5. Stale owner exiting cannot remove a lock acquired by a newer owner
+    swap_lock_rel = "workflows/wf-swap/07_packaging/.v1.lease.lock"
+    swap_lock_disk = projects_dir / "lock-proj" / swap_lock_rel
+    with atomic_version_lock(
+        storage=storage,
+        project_slug="lock-proj",
+        lock_rel_path=swap_lock_rel,
+        timeout_seconds=1.0,
+        stale_after_seconds=10.0,
+    ):
+        swap_lock_disk.write_text(
+            json.dumps(
+                {
+                    "owner": "newer-lock-owner",
+                    "pid": 54321,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "expires_at": (
+                        datetime.now(timezone.utc) + timedelta(seconds=60)
+                    ).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+    assert swap_lock_disk.exists()
+    assert json.loads(swap_lock_disk.read_text(encoding="utf-8"))["owner"] == "newer-lock-owner"
+
+    # 6. Failed lock transition leaves reservation and completed export intact
+    svc = ExportService()
+    schema = SchemaRegistry(Settings().resolved_schemas_dir).load_schema("qa-pairs")
+    res = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="lock-proj",
+        workflow_id="wf-intact",
+        dataset_name="IntactDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=_sample_records(),  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    intact_res_rel = "workflows/wf-intact/07_packaging/.v1.reservation"
+    intact_lock_rel = "workflows/wf-intact/07_packaging/.v1.lease.lock"
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="lock-proj",
+        relative_path=intact_res_rel,
+        data=json.dumps(
+            {
+                "owner": "other-owner",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="lock-proj",
+        relative_path=intact_lock_rel,
+        data=json.dumps(
+            {
+                "owner": "other-lock-owner",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+    with (
+        pytest.raises(ExportEngineError),
+        atomic_version_lock(
+            storage=storage,
+            project_slug="lock-proj",
+            lock_rel_path=intact_lock_rel,
+            timeout_seconds=0.06,
+        ),
+    ):
+        pass
+    assert (projects_dir / "lock-proj" / res.manifest_path).exists()
+    assert (projects_dir / "lock-proj" / intact_res_rel).exists()
