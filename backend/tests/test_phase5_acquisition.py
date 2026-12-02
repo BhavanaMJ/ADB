@@ -1650,4 +1650,75 @@ def test_per_item_cleanup_failure_persists_recoverable_errors(tmp_path: Path) ->
 
     engine.dispose()
 
-    engine.dispose()
+
+def test_streaming_terminal_signals_under_backpressure() -> None:
+    """EOF and reader exceptions are never dropped when the bounded queue is full."""
+    import threading
+    import time
+
+    from app.acquisition.security import _iter_bytes_with_deadline
+
+    class _FakeResp:
+        def __init__(self, chunks: list[bytes], exc: BaseException | None = None) -> None:
+            self._chunks = chunks
+            self._exc = exc
+            self.all_yielded = threading.Event()
+
+        def iter_bytes(self, chunk_size: int = 65536) -> Any:
+            _ = chunk_size
+            yield from self._chunks
+            self.all_yielded.set()
+            if self._exc is not None:
+                raise self._exc
+
+    # 1. Reader fills maxsize=4 queue and reaches EOF while consumer is delayed > 50ms
+    resp_eof = _FakeResp([b"c1", b"c2", b"c3", b"c4", b"c5"])
+    it_eof = _iter_bytes_with_deadline(
+        resp_eof,  # type: ignore[arg-type]
+        deadline=time.monotonic() + 2.0,
+        clock=time.monotonic,
+        total_timeout=2.0,
+    )
+    first_eof = next(it_eof)
+    assert resp_eof.all_yielded.wait(timeout=1.0)
+    time.sleep(0.15)  # Longer than the 50ms queue put timeout
+    received = [first_eof, *list(it_eof)]
+    assert received == [b"c1", b"c2", b"c3", b"c4", b"c5"]
+
+    # 2. Reader raises an exception while maxsize=4 queue is full and consumer is delayed
+    resp_err = _FakeResp([b"a", b"b", b"c", b"d", b"e"], exc=ValueError("stream boom"))
+    it_err = _iter_bytes_with_deadline(
+        resp_err,  # type: ignore[arg-type]
+        deadline=time.monotonic() + 2.0,
+        clock=time.monotonic,
+        total_timeout=2.0,
+    )
+    first_err = next(it_err)
+    assert first_err == b"a"
+    assert resp_err.all_yielded.wait(timeout=1.0)
+    time.sleep(0.15)
+    with pytest.raises(ValueError, match="stream boom"):
+        list(it_err)
+
+    # 3. Consumer exits early while reader is blocked on full queue -> reader stops cleanly
+    reader_exited = threading.Event()
+
+    class _InfiniteResp:
+        def iter_bytes(self, chunk_size: int = 65536) -> Any:
+            _ = chunk_size
+            try:
+                for i in range(1000):
+                    yield f"chunk-{i}".encode()
+            finally:
+                reader_exited.set()
+
+    it_early = _iter_bytes_with_deadline(
+        _InfiniteResp(),  # type: ignore[arg-type]
+        deadline=time.monotonic() + 2.0,
+        clock=time.monotonic,
+        total_timeout=2.0,
+    )
+    first = next(it_early)
+    assert first == b"chunk-0"
+    it_early.close()
+    assert reader_exited.wait(timeout=1.0)

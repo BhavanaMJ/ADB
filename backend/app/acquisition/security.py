@@ -1,6 +1,5 @@
 """SSRF protection, DNS-pinned HTTPS transport, and bounded streaming integrity."""
 
-import contextlib
 import hashlib
 import ipaddress
 import os
@@ -213,23 +212,25 @@ def _iter_bytes_with_deadline(
     chunk_q: queue.Queue[tuple[bytes | None, BaseException | None]] = queue.Queue(maxsize=4)
     stop_event = threading.Event()
 
+    def _put_item(item: tuple[bytes | None, BaseException | None]) -> bool:
+        while not stop_event.is_set():
+            try:
+                chunk_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _reader() -> None:
         try:
             for chunk in resp.iter_bytes(chunk_size=chunk_size):
                 if stop_event.is_set():
                     return
-                while not stop_event.is_set():
-                    try:
-                        chunk_q.put((chunk, None), timeout=0.05)
-                        break
-                    except queue.Full:
-                        continue
-            if not stop_event.is_set():
-                chunk_q.put((None, None), timeout=0.05)
+                if not _put_item((chunk, None)):
+                    return
+            _put_item((None, None))
         except BaseException as exc:  # noqa: BLE001
-            if not stop_event.is_set():
-                with contextlib.suppress(queue.Full):
-                    chunk_q.put((None, exc), timeout=0.05)
+            _put_item((None, exc))
 
     reader_thread = threading.Thread(target=_reader, name="adb-stream-reader", daemon=True)
     reader_thread.start()
