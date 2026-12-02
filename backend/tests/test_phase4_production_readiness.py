@@ -73,6 +73,11 @@ class FakeS3Client:
         self._objects: dict[str, tuple[bytes, dict[str, str], datetime]] = {}
         self.fail_on_operation: str | None = None
         self.permission_denied: bool = False
+        self.fail_on_delete_at_call: int | None = None
+        self.delete_call_count: int = 0
+        self.fail_on_copy_at_call: int | None = None
+        self.copy_call_count: int = 0
+        self.fail_on_restore_copy: bool = False
 
     def _check_access(self, bucket: str, op: str) -> None:
         if self.permission_denied:
@@ -129,6 +134,9 @@ class FakeS3Client:
 
     def delete_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:  # noqa: N803
         self._check_access(Bucket, "delete_object")
+        self.delete_call_count += 1
+        if self.fail_on_delete_at_call == self.delete_call_count:
+            raise _FakeClientError("InternalError", 500)
         with self._lock:
             self._objects.pop(Key, None)
         return {}
@@ -142,6 +150,11 @@ class FakeS3Client:
     ) -> dict[str, Any]:
         self._check_access(Bucket, "copy_object")
         src_key = CopySource["Key"]
+        self.copy_call_count += 1
+        if self.fail_on_copy_at_call == self.copy_call_count:
+            raise _FakeClientError("InternalError", 500)
+        if self.fail_on_restore_copy and "_archived/" in src_key:
+            raise _FakeClientError("InternalError", 500)
         with self._lock:
             if src_key not in self._objects:
                 raise _FakeClientError("NoSuchKey", 404)
@@ -488,3 +501,219 @@ def test_rate_limiting_memory_redis_and_exclusions(tmp_path: Path) -> None:
     assert isinstance(build_rate_limiter(Settings(rate_limit_enabled=True)), InMemoryRateLimiter)
     assert build_rate_limiter(Settings(rate_limit_enabled=False)) is None
     _ = uuid.uuid4()
+
+
+def test_trusted_proxy_ip_extraction_and_spoofing_protection() -> None:
+    """Trusted-proxy chain parsing walks right-to-left and blocks XFF spoofing."""
+    from app.core.rate_limit import derive_client_key_hash, resolve_client_ip
+
+    # 1. Direct client without a proxy
+    assert (
+        resolve_client_ip(
+            client_host="198.51.100.10",
+            forwarded_for=None,
+            trusted_proxy_hosts="10.0.0.1",
+        )
+        == "198.51.100.10"
+    )
+
+    # 2. Trusted proxy with normal forwarded chain
+    assert (
+        resolve_client_ip(
+            client_host="10.0.0.1",
+            forwarded_for="198.51.100.10",
+            trusted_proxy_hosts="10.0.0.0/8",
+        )
+        == "198.51.100.10"
+    )
+
+    # 3 & 9. Attacker-supplied spoofed leftmost address cannot change resolved identity
+    real_hash = derive_client_key_hash(
+        client_host="10.0.0.1",
+        forwarded_for="198.51.100.10",
+        trusted_proxy_hosts="10.0.0.1",
+    )
+    spoof_hash = derive_client_key_hash(
+        client_host="10.0.0.1",
+        forwarded_for="1.2.3.4, 5.6.7.8, 198.51.100.10",
+        trusted_proxy_hosts="10.0.0.1",
+    )
+    assert real_hash == spoof_hash
+
+    # 4. Multiple trusted proxies skipped from right to left
+    assert (
+        resolve_client_ip(
+            client_host="10.0.0.1",
+            forwarded_for="1.2.3.4, 198.51.100.22, 10.0.0.2, 10.0.0.3",
+            trusted_proxy_hosts="10.0.0.1,10.0.0.2,10.0.0.3",
+        )
+        == "198.51.100.22"
+    )
+
+    # 5. Untrusted immediate peer supplying X-Forwarded-For is ignored
+    assert (
+        resolve_client_ip(
+            client_host="203.0.113.5",
+            forwarded_for="198.51.100.10",
+            trusted_proxy_hosts="10.0.0.1",
+        )
+        == "203.0.113.5"
+    )
+
+    # 6. Invalid IPv4 / IPv6 entries fall back to immediate peer; valid IPv6 works
+    assert (
+        resolve_client_ip(
+            client_host="10.0.0.1",
+            forwarded_for="999.999.999.999",
+            trusted_proxy_hosts="10.0.0.1",
+        )
+        == "10.0.0.1"
+    )
+    assert (
+        resolve_client_ip(
+            client_host="10.0.0.1",
+            forwarded_for="2001:db8::zzzz",
+            trusted_proxy_hosts="10.0.0.1",
+        )
+        == "10.0.0.1"
+    )
+    assert (
+        resolve_client_ip(
+            client_host="10.0.0.1",
+            forwarded_for="2001:0db8:0000:0000:0000:0000:0000:0001",
+            trusted_proxy_hosts="10.0.0.1",
+        )
+        == "2001:db8::1"
+    )
+
+    # 7. Empty and malformed forwarded headers fall back to immediate peer
+    for bad_xff in ("", "   ", ",", "spoofed\ninjection"):
+        assert (
+            resolve_client_ip(
+                client_host="10.0.0.1",
+                forwarded_for=bad_xff,
+                trusted_proxy_hosts="10.0.0.1",
+            )
+            == "10.0.0.1"
+        )
+
+    # 8. Different actual client IPs produce different rate-limit keys
+    h1 = derive_client_key_hash(
+        client_host="10.0.0.1", forwarded_for="198.51.100.10", trusted_proxy_hosts="10.0.0.1"
+    )
+    h2 = derive_client_key_hash(
+        client_host="10.0.0.1", forwarded_for="198.51.100.11", trusted_proxy_hosts="10.0.0.1"
+    )
+    assert h1 != h2
+
+
+def test_s3_staging_self_compensation_and_rollback_invariants(tmp_path: Path) -> None:
+    """Failed S3 staging never leaves an active project missing original objects."""
+    fake = FakeS3Client(bucket="adb-test")
+    s3 = S3Storage(bucket="adb-test", prefix="adb", client=fake)
+    svc = StorageService(s3)
+    svc.create_project_workspace("comp-proj")
+    svc.save_file("comp-proj", "01_raw/a.txt", b"alpha-content", overwrite=True)
+    svc.save_file("comp-proj", "01_raw/b.txt", b"beta-content", overwrite=True)
+
+    # 2. Copy failure before all objects copied -> partial archive removed, originals intact
+    fake.fail_on_copy_at_call = 2
+    with pytest.raises(StorageError):
+        s3.stage_project_workspace("comp-proj")
+    fake.fail_on_copy_at_call = None
+    assert svc.read_file("comp-proj", "01_raw/a.txt") == b"alpha-content"
+    assert svc.read_file("comp-proj", "01_raw/b.txt") == b"beta-content"
+    assert not [k for k in fake._objects if "_archived/" in k]
+
+    # 3. Failure deleting the FIRST original object -> originals intact, archive cleaned
+    fake.delete_call_count = 0
+    fake.fail_on_delete_at_call = 1
+    with pytest.raises(StorageError, match="safely restored"):
+        s3.stage_project_workspace("comp-proj")
+    fake.fail_on_delete_at_call = None
+    assert svc.read_file("comp-proj", "01_raw/a.txt") == b"alpha-content"
+    assert svc.read_file("comp-proj", "01_raw/b.txt") == b"beta-content"
+    assert not [k for k in fake._objects if "_archived/" in k]
+
+    # 4 & 5. Failure deleting a LATER original object after >=1 deletion -> compensated & verified!
+    fake.delete_call_count = 0
+    fake.fail_on_delete_at_call = 2
+    with pytest.raises(StorageError, match="safely restored"):
+        s3.stage_project_workspace("comp-proj")
+    fake.fail_on_delete_at_call = None
+    assert svc.read_file("comp-proj", "01_raw/a.txt") == b"alpha-content"
+    assert svc.read_file("comp-proj", "01_raw/b.txt") == b"beta-content"
+    assert not [k for k in fake._objects if "_archived/" in k]
+
+    # 6. Compensation failure -> archived objects remain available under _archived/
+    fake.delete_call_count = 0
+    fake.fail_on_delete_at_call = 2
+    fake.fail_on_restore_copy = True
+    with pytest.raises(StorageError, match="archived objects are preserved"):
+        s3.stage_project_workspace("comp-proj")
+    fake.fail_on_delete_at_call = None
+    fake.fail_on_restore_copy = False
+    archived_keys = [k for k in fake._objects if "_archived/comp-proj__" in k]
+    assert len(archived_keys) >= 2
+    # Clean up test archive and restore b.txt for archival/deletion tests
+    for k in archived_keys:
+        fake._objects.pop(k, None)
+    svc.save_file("comp-proj", "01_raw/b.txt", b"beta-content", overwrite=True)
+
+    # 1 & 8. Successful archival (archive=True) and permanent deletion (confirm=True)
+    arch_prefix = s3.delete_project_workspace("comp-proj", archive=True)
+    assert arch_prefix is not None and "_archived/comp-proj__" in arch_prefix
+    assert len(svc.list_files("comp-proj")) == 0
+    assert any(k.startswith(arch_prefix) for k in fake._objects)
+
+    s3.restore_staged_workspace("comp-proj", arch_prefix)
+    assert svc.read_file("comp-proj", "01_raw/a.txt") == b"alpha-content"
+    assert s3.delete_project_workspace("comp-proj", confirm=True) is None
+    assert not [k for k in fake._objects if "comp-proj" in k]
+    _ = tmp_path
+
+
+def test_metrics_dependency_honesty_and_frontend_nginx_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Metrics endpoint fails honestly when prometheus-client missing; Nginx avoids /api/api."""
+    from app.api import health as health_mod
+
+    # 1. Dependency present & enabled -> 200 OK
+    s_on = Settings(adb_workspace_root=tmp_path, metrics_enabled=True, rate_limit_enabled=False)
+    app_on, eng_on = _build_test_app(tmp_path, s_on)
+    try:
+        with TestClient(app_on) as client:
+            assert client.get("/metrics").status_code == 200
+            # Dependency absent while enabled -> 501 Not Implemented (never 200 placeholder)
+            monkeypatch.setattr(health_mod, "is_metrics_available", lambda: False)
+            r501 = client.get("/metrics")
+            assert r501.status_code == 501
+            assert "prometheus-client" in r501.json()["detail"]
+    finally:
+        eng_on.dispose()
+
+    # 2. METRICS_ENABLED=false -> 404 Not Found
+    monkeypatch.setattr(health_mod, "is_metrics_available", lambda: True)
+    s_off = Settings(adb_workspace_root=tmp_path, metrics_enabled=False, rate_limit_enabled=False)
+    monkeypatch.setattr(health_mod, "get_settings", lambda: s_off)
+    app_off, eng_off = _build_test_app(tmp_path, s_off)
+    try:
+        with TestClient(app_off) as client:
+            assert client.get("/metrics").status_code == 404
+    finally:
+        eng_off.dispose()
+
+    # 3. Frontend Dockerfile, Nginx, and Compose routing checks
+    repo_root = Path(__file__).resolve().parents[2]
+    fe_dockerfile = (repo_root / "frontend" / "Dockerfile").read_text(encoding="utf-8")
+    nginx_conf = (repo_root / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+    compose_yml = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert 'ARG VITE_API_BASE_URL=""' in fe_dockerfile
+    assert "VITE_API_BASE_URL=/api\n" not in fe_dockerfile
+    assert "proxy_pass http://backend:8000;" in nginx_conf
+    assert "proxy_pass http://backend:8000/api/;" not in nginx_conf
+    assert "VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}" in compose_yml
+    assert "AWS_ACCESS_KEY_ID:" in compose_yml
+    assert "minio-init:" in compose_yml

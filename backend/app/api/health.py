@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.schemas import SystemHealthResponse
 from app.core.config import Settings, get_settings
-from app.core.metrics import render_prometheus_metrics
+from app.core.metrics import is_metrics_available, render_prometheus_metrics
 from app.database.session import get_db
 from app.storage import LocalStorage, S3Storage, build_storage_service
 
@@ -117,9 +117,17 @@ def system_health_check(db: Session = Depends(get_db)) -> SystemHealthResponse:
 
 @router.get("/metrics", summary="Prometheus metrics exposition")
 def metrics_endpoint() -> Response:
-    """Expose low-cardinality Prometheus metrics when enabled."""
+    """Expose low-cardinality Prometheus metrics when enabled and available."""
     settings = get_settings()
     if not settings.metrics_enabled:
         raise HTTPException(status_code=404, detail="Metrics endpoint is disabled.")
+    if not is_metrics_available():
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "Prometheus metrics require optional 'prometheus-client' package. "
+                "Install with: pip install 'adb-backend[observability]'."
+            ),
+        )
     payload, content_type = render_prometheus_metrics()
     return Response(content=payload, media_type=content_type)

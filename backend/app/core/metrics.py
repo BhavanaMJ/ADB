@@ -59,6 +59,10 @@ class _MetricsStore:
         )
         self._enabled = True
 
+    @property
+    def is_available(self) -> bool:
+        return self._enabled
+
     def record_http_request(
         self, *, method: str, route: str, status_code: int, duration_seconds: float
     ) -> None:
@@ -116,7 +120,14 @@ def record_storage_failure(*, provider: str, operation: str) -> None:
     _METRICS.record_storage_failure(provider=provider, operation=operation)
 
 
+def is_metrics_available() -> bool:
+    """Return True if optional prometheus_client is installed and initialized."""
+    return _METRICS.is_available
+
+
 def render_prometheus_metrics() -> tuple[bytes, str]:
     """Render Prometheus exposition bytes and content-type."""
+    if not _METRICS.is_available:
+        raise RuntimeError("prometheus_client is not installed")
     return _METRICS.render()
 

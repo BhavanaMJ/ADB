@@ -34,7 +34,7 @@ ADB runs **local-first by default** (`DATABASE_PROVIDER=sqlite`, `STORAGE_PROVID
 - `GET /health` & `GET /api/v1/health`: Fast liveness check (no database or storage I/O).
 - `GET /ready` & `GET /api/v1/ready`: Readiness probe checking database (`SELECT 1`) and configured storage (`LocalStorage` root or `S3Storage.check_connectivity()`), returning HTTP `503` when degraded.
 - `GET /system/health` & `GET /api/v1/system/health`: Detailed system health response (`status`, `database_ok`, `storage_ok`).
-- `GET /metrics` & `GET /api/v1/metrics`: Prometheus exposition format (controlled by `METRICS_ENABLED=true`) with low-cardinality metrics (`adb_http_requests_total`, `adb_http_request_duration_seconds`, `adb_workflows_total`, `adb_worker_failures_total`, `adb_storage_failures_total`).
+- `GET /metrics` & `GET /api/v1/metrics`: Prometheus exposition format (controlled by `METRICS_ENABLED=true`; returns HTTP `404` when disabled, or HTTP `501` if optional `prometheus-client` is not installed) with low-cardinality metrics (`adb_http_requests_total`, `adb_http_request_duration_seconds`, `adb_workflows_total`, `adb_worker_failures_total`, `adb_storage_failures_total`).
 
 ---
 
@@ -57,7 +57,7 @@ docker compose up -d
 ```
 
 ### Start with Optional Infrastructure Profiles (`postgres`, `s3`, `redis`, or `cloud`)
-Provide required passwords/credentials in `.env` (never commit `.env`):
+Provide required passwords/credentials in `.env` (never commit `.env`). The `frontend` container uses same-origin `/api/v1/...` routing through Nginx on port `8080`, while `backend:8000` remains internal to the Compose network. The `s3`/`cloud` profile includes a one-shot `minio-init` service that provisions `${S3_BUCKET:-adb-datasets}` once MinIO is healthy, and `backend/scripts/entrypoint.sh` waits for PostgreSQL/Redis readiness when enabled:
 ```bash
 docker compose --profile cloud up -d
 ```

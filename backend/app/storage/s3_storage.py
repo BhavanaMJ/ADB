@@ -351,15 +351,44 @@ class S3Storage(StorageBackend):
             directory_count=len(dirs),
         )
 
-    def _copy_prefix(self, src_prefix: str, dst_prefix: str) -> list[str]:
-        """Copy all objects under `src_prefix` to `dst_prefix`; roll back dst on failure."""
+    def _sha256_of_key(self, key: str) -> str:
+        """Compute SHA-256 hex digest of an S3 object by streaming chunks."""
+        try:
+            resp = self._client.get_object(Bucket=self._bucket, Key=key)
+            body = resp["Body"]
+            hasher = hashlib.sha256()
+            if hasattr(body, "iter_chunks"):
+                for chunk in body.iter_chunks(chunk_size=_CHUNK_SIZE):
+                    if chunk:
+                        hasher.update(chunk)
+            else:
+                hasher.update(body.read())
+            return hasher.hexdigest()
+        except Exception as exc:
+            raise _map_s3_error(exc, context=f"checksum:{key}") from exc
+
+    def _is_archive_prefix(self, prefix: str) -> bool:
+        """Verify that `prefix` is strictly scoped under the `_archived/` namespace."""
+        base = f"{self._prefix}/_archived/" if self._prefix else "_archived/"
+        return prefix.startswith(base) and len(prefix) > len(base)
+
+    def _copy_and_verify_prefix(
+        self, src_prefix: str, dst_prefix: str
+    ) -> list[tuple[str, str, str]]:
+        """Copy objects from `src_prefix` to `dst_prefix` and verify SHA-256 of each copy.
+
+        If any copy or verification fails, deletes only the destination keys created by
+        this attempt and leaves `src_prefix` untouched.
+        """
         objects = self._list_raw_keys(src_prefix)
-        copied_dst_keys: list[str] = []
+        copied: list[tuple[str, str, str]] = []
+        created_dst_keys: list[str] = []
         try:
             for obj in objects:
                 src_key = str(obj.get("Key", ""))
                 if not src_key.startswith(src_prefix):
                     continue
+                src_sha = self._sha256_of_key(src_key)
                 suffix = src_key[len(src_prefix) :]
                 dst_key = f"{dst_prefix}{suffix}"
                 self._client.copy_object(
@@ -367,17 +396,20 @@ class S3Storage(StorageBackend):
                     CopySource={"Bucket": self._bucket, "Key": src_key},
                     Key=dst_key,
                 )
-                copied_dst_keys.append(dst_key)
+                created_dst_keys.append(dst_key)
+                dst_sha = self._sha256_of_key(dst_key)
+                if dst_sha != src_sha:
+                    raise StorageError(
+                        f"Checksum mismatch copying {src_key!r} -> {dst_key!r}: "
+                        f"expected {src_sha}, got {dst_sha}"
+                    )
+                copied.append((src_key, dst_key, src_sha))
         except Exception as exc:
-            for dst_key in copied_dst_keys:
+            for dst_key in created_dst_keys:
                 with contextlib.suppress(Exception):
                     self._client.delete_object(Bucket=self._bucket, Key=dst_key)
             raise _map_s3_error(exc, context=f"copy_prefix:{src_prefix}->{dst_prefix}") from exc
-        return [
-            str(obj.get("Key", ""))
-            for obj in objects
-            if str(obj.get("Key", "")).startswith(src_prefix)
-        ]
+        return copied
 
     def _delete_keys(self, keys: list[str]) -> None:
         for key in keys:
@@ -386,25 +418,80 @@ class S3Storage(StorageBackend):
             except Exception as exc:
                 raise _map_s3_error(exc, context=f"delete_key:{key}") from exc
 
+    def _compensate_partial_staging(
+        self,
+        *,
+        copied: list[tuple[str, str, str]],
+        deleted_src_keys: list[str],
+    ) -> None:
+        """Restore deleted original keys from archive and verify checksums before cleanup."""
+        deleted_set = set(deleted_src_keys)
+        for src_key, dst_key, expected_sha in copied:
+            if src_key not in deleted_set:
+                continue
+            self._client.copy_object(
+                Bucket=self._bucket,
+                CopySource={"Bucket": self._bucket, "Key": dst_key},
+                Key=src_key,
+            )
+            restored_sha = self._sha256_of_key(src_key)
+            if restored_sha != expected_sha:
+                raise StorageError(
+                    f"Restored object {src_key!r} failed checksum verification: "
+                    f"expected {expected_sha}, got {restored_sha}"
+                )
+
     def stage_project_workspace(self, project_slug: str) -> str | None:
-        """Archive project prefix objects into `_archived/` before DB deletion commit."""
+        """Archive project prefix objects into `_archived/` with self-compensating rollback."""
         proj_prefix = self._project_prefix(project_slug)
         objects = self._list_raw_keys(proj_prefix)
         if not objects:
             return None
         archive_prefix = self._archive_prefix(project_slug)
-        src_keys = self._copy_prefix(proj_prefix, archive_prefix)
-        self._delete_keys(src_keys)
+        copied = self._copy_and_verify_prefix(proj_prefix, archive_prefix)
+
+        deleted_src_keys: list[str] = []
+        try:
+            for src_key, _, _ in copied:
+                self._client.delete_object(Bucket=self._bucket, Key=src_key)
+                deleted_src_keys.append(src_key)
+        except Exception as del_exc:
+            try:
+                self._compensate_partial_staging(
+                    copied=copied,
+                    deleted_src_keys=deleted_src_keys,
+                )
+            except Exception as restore_exc:
+                # Preserve archive_prefix so no data is lost!
+                raise StorageError(
+                    f"Failed deleting original object for {project_slug!r} ({del_exc}) "
+                    f"and restoration failed ({restore_exc}); archived objects are preserved "
+                    f"at {archive_prefix!r}."
+                ) from del_exc
+
+            # Only delete archive objects after restoration has been verified.
+            for _, dst_key, _ in copied:
+                with contextlib.suppress(Exception):
+                    self._client.delete_object(Bucket=self._bucket, Key=dst_key)
+            raise StorageError(
+                f"Failed deleting original object for {project_slug!r} ({del_exc}); "
+                "workspace was safely restored from archive."
+            ) from del_exc
+
         return archive_prefix
 
     def restore_staged_workspace(self, project_slug: str, staged_path: str) -> None:
         """Restore staged/archived prefix objects back to the project prefix on DB rollback."""
+        if not self._is_archive_prefix(staged_path):
+            raise StorageError(f"Refusing to restore non-archive prefix {staged_path!r}.")
         proj_prefix = self._project_prefix(project_slug)
-        archived_keys = self._copy_prefix(staged_path, proj_prefix)
-        self._delete_keys(archived_keys)
+        restored = self._copy_and_verify_prefix(staged_path, proj_prefix)
+        self._delete_keys([src_key for src_key, _, _ in restored])
 
     def finalize_staged_deletion(self, staged_path: str) -> None:
         """Permanently delete archived objects after DB commit succeeds."""
+        if not self._is_archive_prefix(staged_path):
+            raise StorageError(f"Refusing to delete non-archive prefix {staged_path!r}.")
         objects = self._list_raw_keys(staged_path)
         keys = [str(obj.get("Key", "")) for obj in objects if obj.get("Key")]
         self._delete_keys(keys)

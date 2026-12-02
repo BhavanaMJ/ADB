@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+import ipaddress
 import math
 import threading
 import time
@@ -160,6 +161,64 @@ def classify_rate_limit_bucket(path: str, settings: Settings) -> tuple[str, int]
     return "default", settings.rate_limit_default_requests
 
 
+def _parse_trusted_networks(
+    trusted_proxy_hosts: str,
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse comma-separated trusted proxy IPs or CIDRs, ignoring malformed entries."""
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in trusted_proxy_hosts.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def _is_trusted_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    trusted_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    return any(addr in net for net in trusted_networks)
+
+
+def resolve_client_ip(
+    *,
+    client_host: str | None,
+    forwarded_for: str | None,
+    trusted_proxy_hosts: str,
+) -> str:
+    """Resolve client IP safely by walking X-Forwarded-For right-to-left past trusted proxies."""
+    if not client_host:
+        return "unknown"
+    try:
+        peer_ip = ipaddress.ip_address(client_host.strip())
+    except ValueError:
+        return client_host.strip() or "unknown"
+
+    trusted_networks = _parse_trusted_networks(trusted_proxy_hosts)
+    if not trusted_networks or not _is_trusted_ip(peer_ip, trusted_networks):
+        return peer_ip.compressed
+
+    if not forwarded_for or not forwarded_for.strip():
+        return peer_ip.compressed
+
+    for entry in reversed(forwarded_for.split(",")):
+        candidate = entry.strip()
+        if not candidate:
+            return peer_ip.compressed
+        try:
+            addr = ipaddress.ip_address(candidate)
+        except ValueError:
+            return peer_ip.compressed
+        if not _is_trusted_ip(addr, trusted_networks):
+            return addr.compressed
+
+    return peer_ip.compressed
+
+
 def derive_client_key_hash(
     *,
     client_host: str | None,
@@ -167,13 +226,12 @@ def derive_client_key_hash(
     trusted_proxy_hosts: str,
 ) -> str:
     """Derive a non-sensitive hashed client identifier for rate limiting."""
-    host = client_host or "unknown"
-    trusted = {h.strip() for h in trusted_proxy_hosts.split(",") if h.strip()}
-    if forwarded_for and host in trusted:
-        first_hop = forwarded_for.split(",", 1)[0].strip()
-        if first_hop:
-            host = first_hop
-    return hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+    resolved = resolve_client_ip(
+        client_host=client_host,
+        forwarded_for=forwarded_for,
+        trusted_proxy_hosts=trusted_proxy_hosts,
+    )
+    return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
 
 
 def build_rate_limiter(settings: Settings) -> RateLimitBackend | None:
