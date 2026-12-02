@@ -28,3 +28,8 @@
 - Optional S3/MinIO object-storage adapter (`S3Storage`) with reversible staged archival and fail-closed `LocalStorage` enforcement for atomic exports.
 - Request correlation (`X-Request-ID`), `/ready` readiness probe, Prometheus `/metrics`, configurable `memory`/`redis` API rate limiting, and multi-stage Docker + Compose packaging.
 
+## Phase 5 — Data Acquisition & Provenance Engine (Completed)
+- Modular `app/acquisition/` subsystem with `SourceProvider` registry, official Openverse and Wikimedia Commons discovery adapters, and local tabular import (CSV, JSON, JSONL, optional Parquet).
+- SSRF-protected bounded streaming downloads (`SafeHttpDownloader` with HTTPS enforcement, allowlisted hosts, DNS IP validation, redirect validation, MIME/size/SHA-256 verification).
+- SQLite `AcquisitionRun` & `AcquiredSourceItem` models (`3d0fbcbb2395`), immutable provenance manifests (`01_research/acquisitions/{run_id}/`), conservative license evidence (`commercial_ready=false`, `release_ready=false`, `rights_review_required=true`), Researcher/Synthesizer provenance separation, and React `AcquisitionPanel`.
+

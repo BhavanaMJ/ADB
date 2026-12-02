@@ -2,6 +2,7 @@
 
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -22,6 +23,7 @@ class ResearcherInput(BaseModel):
     dataset_type: str = Field(min_length=1)
     description: str = Field(min_length=1)
     configured_sources: list[str] = Field(default_factory=list)
+    acquired_sources: list[dict[str, Any]] = Field(default_factory=list)
     retrieval_configured: bool = False
 
 
@@ -150,24 +152,60 @@ class ResearcherAgent(BaseAgent[ResearcherOutput]):
         gaps = list(parsed.get("gaps") or [])
         warnings: list[str] = []
 
-        if not data.retrieval_configured:
+        # Incorporate actual persisted acquisition records when explicitly selected.
+        persisted_records: list[ResearchSourceRecord] = []
+        for acq in data.acquired_sources:
+            if not isinstance(acq, dict):
+                continue
+            prov_id = str(acq.get("provider_item_id") or acq.get("id") or "").strip()
+            provider_name = str(acq.get("provider") or "unknown").strip()
+            if not prov_id:
+                continue
+            lic_status = str(acq.get("license_evidence_status") or "unknown")
+            persisted_records.append(
+                ResearchSourceRecord(
+                    configured_identifier=f"{provider_name}:{prov_id}",
+                    name=str(acq.get("title") or prov_id),
+                    identifier=prov_id,
+                    retrieval_status="acquired",
+                    license_status=lic_status,
+                    suitability="persisted_acquired_source",
+                    notes=(
+                        f"provider={provider_name}; sha256={acq.get('file_checksum')}; "
+                        f"source_url={acq.get('source_page_url')}"
+                    ),
+                )
+            )
+            if acq.get("rights_review_required", True) or lic_status in (
+                "unknown",
+                "conflicting",
+            ):
+                unresolved.append(
+                    f"Rights review required for {provider_name}:{prov_id} "
+                    f"(license_evidence_status={lic_status})."
+                )
+
+        combined_sources = persisted_records + accepted_sources
+        retrieval_performed = len(persisted_records) > 0
+
+        if not retrieval_performed and not data.retrieval_configured:
             warnings.append(
                 "Source retrieval capability is not configured; "
                 "source retrieval and verification were not performed."
             )
-        if not data.configured_sources:
+        if not data.configured_sources and not persisted_records:
             warnings.append("No external sources configured; relying on synthetic specification.")
         if rejected_sources:
             warnings.append(
                 f"Rejected {len(rejected_sources)} unconfigured source(s) returned by model: "
                 f"{', '.join(rejected_sources)}"
             )
-        if unresolved or accepted_sources:
+        if unresolved or combined_sources:
             warnings.append("Source licenses remain unverified without independent legal evidence.")
 
         output = ResearcherOutput(
-            retrieval_performed=False,
-            sources=accepted_sources,
+            retrieval_performed=retrieval_performed,
+            sources=combined_sources,
             rejected_unconfigured_sources=rejected_sources,
             unresolved_licensing_questions=unresolved,
             gaps=gaps,

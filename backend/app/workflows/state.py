@@ -19,6 +19,8 @@ class WorkflowGraphState(TypedDict, total=False):
     schema_version: str
     template_id: str | None
     configured_sources: list[str]
+    acquired_sources: list[dict[str, Any]]
+    provenance_summary: dict[str, Any] | None
     batch_size: int
 
     status: str

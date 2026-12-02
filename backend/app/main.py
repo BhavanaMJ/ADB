@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.acquisition import router as acquisition_router
 from app.api.artifacts import router as artifacts_router
 from app.api.health import router as health_router
 from app.api.llm import router as llm_router
@@ -162,6 +163,7 @@ def create_app(
     application.include_router(llm_router, prefix="/api/v1")
     application.include_router(workflows_router, prefix="/api/v1")
     application.include_router(artifacts_router, prefix="/api/v1")
+    application.include_router(acquisition_router, prefix="/api/v1")
     return application
 
 

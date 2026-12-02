@@ -621,6 +621,7 @@ class ExportService:
                 benchmark_summary=benchmark_summary,
                 split_summary=split_summary,
                 configured_sources=configured_sources,
+                provenance_summary=provenance_summary,
             )
             card_rel = self._cards.persist(
                 storage,

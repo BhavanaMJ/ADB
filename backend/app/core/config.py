@@ -95,6 +95,23 @@ class Settings(BaseSettings):
     max_export_size_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     max_review_package_size_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
 
+    # Phase 5: Data Acquisition & Provenance
+    acquisition_max_search_results: int = Field(default=50, ge=1, le=200)
+    acquisition_max_selected_items: int = Field(default=25, ge=1, le=100)
+    acquisition_max_item_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
+    acquisition_max_total_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
+    acquisition_connect_timeout: float = Field(default=5.0, gt=0.0)
+    acquisition_read_timeout: float = Field(default=15.0, gt=0.0)
+    acquisition_total_timeout: float = Field(default=30.0, gt=0.0)
+    acquisition_max_redirects: int = Field(default=3, ge=0, le=5)
+    acquisition_provider_rate_limit_rpm: int = Field(default=30, ge=1)
+    acquisition_import_max_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
+    acquisition_import_max_rows: int = Field(default=50000, ge=1)
+    openverse_api_key: str = Field(default="")
+    wikimedia_user_agent: str = Field(
+        default="ADB-DatasetBuilder/0.1 (local-first; contact=ops@example.invalid)"
+    )
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return parsed list of allowed CORS origins."""

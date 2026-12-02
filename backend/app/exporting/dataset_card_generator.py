@@ -27,6 +27,7 @@ class DatasetCardGenerator:
         benchmark_summary: dict[str, Any] | None = None,
         split_summary: dict[str, Any] | None = None,
         configured_sources: list[str] | None = None,
+        provenance_summary: dict[str, Any] | None = None,
         license_info: str | None = None,
         citation_info: str | None = None,
         maintainer_info: str | None = None,
@@ -152,6 +153,16 @@ class DatasetCardGenerator:
                 "Each record retains its `origin` classification (`synthetic`, `sourced`, or "
                 "`transformed`) and any attached source/attribution metadata. "
                 "Synthetic records are not factual ground truth."
+            ),
+            *(
+                [
+                    "",
+                    "```json",
+                    json.dumps(provenance_summary, indent=2, ensure_ascii=False),
+                    "```",
+                ]
+                if provenance_summary
+                else []
             ),
             "",
             "## 15. License Information",

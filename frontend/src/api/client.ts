@@ -20,6 +20,13 @@ import type {
   WorkflowQualityResponse,
   WorkflowRun,
   WorkflowRunDetail,
+  ProviderDescriptor,
+  SourceSearchResult,
+  AcquisitionRunSummary,
+  AcquisitionRunDetail,
+  AcquiredSourceItem,
+  ProvenanceRecord,
+  LocalImportReport,
 } from "../types/api";
 
 const API_BASE_URL =
@@ -208,6 +215,85 @@ export const apiClient = {
   ): Promise<ReviewAcceptanceRecord> {
     return request<ReviewAcceptanceRecord>(
       `/api/v1/workflows/${workflowRunId}/review-accept`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  listAcquisitionProviders(): Promise<ProviderDescriptor[]> {
+    return request<ProviderDescriptor[]>("/api/v1/acquisition/providers");
+  },
+
+  searchAcquisitionSources(
+    projectId: string,
+    payload: {
+      provider: string;
+      query: string;
+      media_type?: string;
+      license_filter?: string;
+      page?: number;
+      page_size?: number;
+    }
+  ): Promise<SourceSearchResult> {
+    return request<SourceSearchResult>(
+      `/api/v1/projects/${projectId}/acquisition/search`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  acquireSelectedSources(
+    projectId: string,
+    payload: {
+      provider: string;
+      search_id: string;
+      selected_provider_item_ids: string[];
+    }
+  ): Promise<AcquisitionRunDetail> {
+    return request<AcquisitionRunDetail>(
+      `/api/v1/projects/${projectId}/acquisition/runs`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  listAcquisitionRuns(projectId: string): Promise<AcquisitionRunSummary[]> {
+    return request<AcquisitionRunSummary[]>(
+      `/api/v1/projects/${projectId}/acquisition/runs`
+    );
+  },
+
+  listAcquiredItems(projectId: string): Promise<AcquiredSourceItem[]> {
+    return request<AcquiredSourceItem[]>(
+      `/api/v1/projects/${projectId}/acquisition/items`
+    );
+  },
+
+  getItemProvenance(
+    projectId: string,
+    itemId: string
+  ): Promise<ProvenanceRecord> {
+    return request<ProvenanceRecord>(
+      `/api/v1/projects/${projectId}/acquisition/items/${itemId}/provenance`
+    );
+  },
+
+  importLocalDataset(
+    projectId: string,
+    payload: {
+      filename: string;
+      content_base64: string;
+      confirm_overwrite?: boolean;
+    }
+  ): Promise<LocalImportReport> {
+    return request<LocalImportReport>(
+      `/api/v1/projects/${projectId}/acquisition/import`,
       {
         method: "POST",
         body: JSON.stringify(payload),

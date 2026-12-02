@@ -2,7 +2,7 @@
 
 **ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
 
-> **Current Status:** Phase 4 — Production Hardening & Cloud Readiness (Optional PostgreSQL, S3/MinIO, Observability, Rate Limiting & Docker Packaging; Local-First Default Preserved).
+> **Current Status:** Phase 5 — Data Acquisition & Provenance Engine (Openverse & Wikimedia Commons Discovery, SSRF-Safe Bounded Downloads, Local Tabular Import, Immutable Provenance Manifests & Conservative License Evidence; Local-First Default Preserved).
 
 ## Architecture Overview
 
@@ -80,7 +80,9 @@ cp .env.example .env
 - [Benchmark Engine](docs/benchmarking/BENCHMARK_ENGINE.md)
 - [Export Formats](docs/exporting/EXPORT_FORMATS.md)
 - [Production Deployment & Cloud Readiness](docs/deployment/PRODUCTION_DEPLOYMENT.md)
+- [Data Acquisition & Provenance](docs/acquisition/DATA_ACQUISITION_AND_PROVENANCE.md)
 - [Phase 4 Completion Report](docs/reports/PHASE_4_COMPLETION_REPORT.md)
+- [Phase 5 Completion Report](docs/reports/PHASE_5_COMPLETION_REPORT.md)
 - [Dataset Cards](docs/exporting/DATASET_CARDS.md)
 - [ChatGPT Review Package](docs/exporting/CHATGPT_REVIEW_PACKAGE.md)
 - [Phase 0 Completion Report](docs/reports/PHASE_0_COMPLETION_REPORT.md)

@@ -44,7 +44,7 @@ ADB (Autonomous Dataset Builder) is built as a **local-first**, modular, multi-a
   6. `reviewer` — Quality critique and iterative refinement.
   7. `benchmarker` — Evaluation metrics and benchmark scoring.
   8. `exporter` — Packaging, dataset cards, and export artifacts.
-- **`app/validators/`**, **`app/benchmarking/`**, **`app/exporting/`**, **`app/services/`**, **`app/storage/`**: Reusable domain services decoupled from HTTP and agent orchestration (Phase 3 adds workflow-scoped deterministic validation, deduplication, profiling/benchmarking, dataset cards, immutable versioned JSONL/Parquet/Hugging Face exports, download integrity checks, and fail-closed ChatGPT review packaging with separated operator acceptance).
+- **`app/validators/`**, **`app/benchmarking/`**, **`app/exporting/`**, **`app/acquisition/`**, **`app/services/`**, **`app/storage/`**: Reusable domain services decoupled from HTTP and agent orchestration (Phase 3 adds workflow-scoped deterministic validation, deduplication, profiling/benchmarking, dataset cards, immutable versioned exports, and ChatGPT review packaging; Phase 5 adds `app/acquisition/` for Openverse/Wikimedia discovery, SSRF-safe downloads, local tabular import, and immutable provenance manifests).
 - **`worker/`**: Background job execution for long-running dataset pipelines (Phase 1+).
 
 ## 4. Phase 0 Scope

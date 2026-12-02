@@ -430,3 +430,141 @@ export interface WorkflowExportsResponse {
   review_history: Array<Record<string, unknown>>;
   artifacts: DatasetArtifact[];
 }
+
+export interface ProviderDescriptor {
+  provider_id: string;
+  display_name: string;
+  supported_media_types: string[];
+  supports_license_filter: boolean;
+  requires_credentials: boolean;
+  allowed_download_hosts: string[];
+}
+
+export interface SourceLicenseEvidence {
+  reported_license_id: string | null;
+  reported_license_url: string | null;
+  attribution_text: string | null;
+  license_evidence_status: "reported" | "unknown" | "conflicting" | "not_applicable";
+  classification_summary: string;
+  rights_review_required: boolean;
+  commercial_ready: boolean;
+  release_ready: boolean;
+}
+
+export interface SourceItem {
+  provider: string;
+  provider_item_id: string;
+  title: string;
+  creator: string | null;
+  description: string | null;
+  source_page_url: string | null;
+  original_media_url: string | null;
+  thumbnail_url: string | null;
+  media_type: string;
+  mime_type: string | null;
+  file_size_bytes: number | null;
+  license_evidence: SourceLicenseEvidence;
+  source_metadata: Record<string, unknown>;
+}
+
+export interface SourceSearchResult {
+  search_id: string | null;
+  provider: string;
+  query: string;
+  page: number;
+  page_size: number;
+  total_results: number | null;
+  items: SourceItem[];
+  warnings: string[];
+  searched_at: string;
+}
+
+export interface AcquiredSourceItem {
+  id: string;
+  project_id: string;
+  acquisition_run_id: string;
+  provider: string;
+  provider_item_id: string;
+  title: string;
+  creator: string | null;
+  source_page_url: string | null;
+  original_media_url: string | null;
+  media_type: string;
+  mime_type: string | null;
+  acquisition_status: string;
+  license_evidence_status: string;
+  rights_review_required: boolean;
+  commercial_ready: boolean;
+  release_ready: boolean;
+  relative_storage_path: string | null;
+  provenance_path: string | null;
+  file_checksum: string | null;
+  file_size_bytes: number;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface AcquisitionRunSummary {
+  id: string;
+  project_id: string;
+  provider: string;
+  search_query: string;
+  status: string;
+  selected_count: number;
+  acquired_count: number;
+  failed_count: number;
+  rejected_count: number;
+  manifest_path: string | null;
+  manifest_sha256: string | null;
+  started_at: string;
+  completed_at: string | null;
+  error_summary: string[];
+}
+
+export interface AcquisitionRunDetail extends AcquisitionRunSummary {
+  items: AcquiredSourceItem[];
+}
+
+export interface ProvenanceRecord {
+  source_item_id: string;
+  provider: string;
+  provider_item_id: string;
+  source_page_url: string | null;
+  original_media_url: string | null;
+  retrieved_at: string;
+  creator: string | null;
+  title: string;
+  reported_license_id: string | null;
+  reported_license_url: string | null;
+  attribution_text: string | null;
+  media_type: string;
+  mime_type: string | null;
+  file_size_bytes: number;
+  sha256: string;
+  relative_storage_path: string;
+  license_evidence_status: string;
+  classification_summary: string;
+  rights_review_required: boolean;
+  commercial_ready: boolean;
+  release_ready: boolean;
+  origin: string;
+}
+
+export interface LocalImportReport {
+  acquisition_run_id: string;
+  source_item_id: string;
+  original_filename: string;
+  file_format: string;
+  sha256: string;
+  file_size_bytes: number;
+  row_count: number;
+  malformed_row_count: number;
+  columns: string[];
+  warnings: string[];
+  relative_storage_path: string;
+  provenance_manifest_path: string;
+  license_evidence_status: string;
+  rights_review_required: boolean;
+  commercial_ready: boolean;
+  release_ready: boolean;
+}

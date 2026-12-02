@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiClient } from "./api/client";
+import { AcquisitionPanel } from "./components/AcquisitionPanel";
 import { AgentRegistryPanel } from "./components/AgentRegistryPanel";
 import { ArtifactExplorerPanel } from "./components/ArtifactExplorerPanel";
 import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
@@ -360,6 +361,7 @@ export function App() {
                   onUpdateStatus={handleUpdateStatus}
                   onArchive={handleArchiveProject}
                 />
+                <AcquisitionPanel projectId={selectedProject.id} />
                 <WorkflowPanel
                   specifications={specifications}
                   workflows={workflows}
