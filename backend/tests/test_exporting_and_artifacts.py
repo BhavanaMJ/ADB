@@ -1609,7 +1609,8 @@ def test_lease_renewal_failure_fencing_and_newer_owner_protection(
     time.sleep(0.12)
     with pytest.raises(ExportEngineError, match="Timed out waiting"):
         renewer_1.check_health()
-    renewer_1.stop()
+    with pytest.raises(ExportEngineError, match="Timed out waiting"):
+        renewer_1.stop()
     monkeypatch.setattr(svc_mod, "atomic_version_lock", atomic_version_lock)
 
     # 2. Reservation file read failure -> check_health() raises ExportEngineError
@@ -1628,7 +1629,8 @@ def test_lease_renewal_failure_fencing_and_newer_owner_protection(
     time.sleep(0.12)
     with pytest.raises(ExportEngineError, match="Reservation lease renewal failed"):
         renewer_2.check_health()
-    renewer_2.stop()
+    with pytest.raises(ExportEngineError, match="Reservation lease renewal failed"):
+        renewer_2.stop()
 
     # 3. Reservation ownership changing while active -> check_health() raises ExportConflictError
     res_rel_3 = "workflows/wf-stolen/07_packaging/.v1.reservation"
@@ -1656,7 +1658,8 @@ def test_lease_renewal_failure_fencing_and_newer_owner_protection(
     time.sleep(0.12)
     with pytest.raises(ExportConflictError, match="ownership lost"):
         renewer_3.check_health()
-    renewer_3.stop()
+    with pytest.raises(ExportConflictError, match="ownership lost"):
+        renewer_3.stop()
 
     # 4. Renewal thread stopping unexpectedly -> check_health() raises ExportEngineError
     renewer_4 = _ReservationRenewer(
@@ -2236,3 +2239,150 @@ def test_renewer_shutdown_ordering_and_primary_exception_preservation(
     assert not (
         projects_dir / "shut-proj" / "workflows/wf-ord-fail/07_packaging/.v1.reservation"
     ).exists()
+
+
+def test_renewer_stop_propagates_recorded_failures_deterministically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stop() propagates recorded ExportEngineError/ExportConflictError and blocks late success."""
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    from app.exporting import export_service as svc_mod
+    from app.exporting._immutable import write_bytes_atomic
+    from app.exporting.export_service import ExportService, _ReservationRenewer
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("prop-proj")
+    schema = SchemaRegistry(Settings().resolved_schemas_dir).load_schema("qa-pairs")
+
+    # 1. Renewer records ExportEngineError, exits -> stop() propagates it & does not ack
+    res_1 = "workflows/wf-err/07_packaging/.v1.reservation"
+    lock_1 = "workflows/wf-err/07_packaging/.v1.lease.lock"
+    err_recorded = threading.Event()
+    orig_record = _ReservationRenewer._record_failure
+
+    def _signal_record(self: _ReservationRenewer, exc: ExportEngineError) -> None:
+        orig_record(self, exc)
+        err_recorded.set()
+
+    monkeypatch.setattr(_ReservationRenewer, "_record_failure", _signal_record)
+    # Missing res_1 triggers ExportEngineError in _loop
+    r1 = _ReservationRenewer(
+        storage=storage,
+        project_slug="prop-proj",
+        res_rel=res_1,
+        lock_rel=lock_1,
+        owner_token="own-1",
+        ttl_seconds=0.06,
+    )
+    r1.start()
+    assert err_recorded.wait(timeout=2.0)
+    r1._thread.join(timeout=2.0)
+    assert not r1._thread.is_alive()
+    with pytest.raises(ExportEngineError, match="Reservation lease renewal failed"):
+        r1.stop()
+    assert r1._shutdown_acknowledged is False
+
+    # 2. Renewer records ExportConflictError (ownership loss), exits -> stop() preserves type
+    res_2 = "workflows/wf-conflict/07_packaging/.v1.reservation"
+    lock_2 = "workflows/wf-conflict/07_packaging/.v1.lease.lock"
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="prop-proj",
+        relative_path=res_2,
+        data=json.dumps(
+            {
+                "owner": "someone-else",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+    err_recorded.clear()
+    r2 = _ReservationRenewer(
+        storage=storage,
+        project_slug="prop-proj",
+        res_rel=res_2,
+        lock_rel=lock_2,
+        owner_token="own-2",
+        ttl_seconds=0.06,
+    )
+    r2.start()
+    assert err_recorded.wait(timeout=2.0)
+    r2._thread.join(timeout=2.0)
+    assert not r2._thread.is_alive()
+    with pytest.raises(ExportConflictError, match="ownership lost"):
+        r2.stop()
+    assert r2._shutdown_acknowledged is False
+    monkeypatch.setattr(_ReservationRenewer, "_record_failure", orig_record)
+
+    # 3. Failure occurring AFTER the final check_health() cannot return a successful ExportResult
+    svc = ExportService()
+    orig_verify = ExportService._verify_lease_health_and_ownership
+    orig_stop = _ReservationRenewer.stop
+    verify_calls = 0
+
+    def _inject_late_conflict_before_stop(
+        self: _ReservationRenewer, timeout_seconds: float = 5.0
+    ) -> None:
+        # Deterministically simulate renewer recording ownership loss right between
+        # the final check_health() and stop().
+        self._record_failure(
+            ExportConflictError("Reservation ownership lost right before shutdown.")
+        )
+        orig_stop(self, timeout_seconds=timeout_seconds)
+
+    @classmethod  # type: ignore[misc]
+    def _count_verify(cls: type[ExportService], **kwargs: object) -> None:
+        nonlocal verify_calls
+        verify_calls += 1
+        orig_verify(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ExportService, "_verify_lease_health_and_ownership", _count_verify)
+    monkeypatch.setattr(_ReservationRenewer, "stop", _inject_late_conflict_before_stop)
+
+    with pytest.raises(ExportConflictError, match="ownership lost right before shutdown"):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="prop-proj",
+            workflow_id="wf-late-loss",
+            dataset_name="LateLossDS",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=_sample_records(),  # type: ignore[arg-type]
+            include_review_package=False,
+        )
+    assert verify_calls >= 3  # final check_health passed, yet stop() blocked ExportResult
+
+    monkeypatch.setattr(ExportService, "_verify_lease_health_and_ownership", orig_verify)
+    monkeypatch.setattr(_ReservationRenewer, "stop", orig_stop)
+
+    # 4. Terminated renewer with no recorded failure shuts down normally
+    res_4 = "workflows/wf-clean/07_packaging/.v1.reservation"
+    lock_4 = "workflows/wf-clean/07_packaging/.v1.lease.lock"
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="prop-proj",
+        relative_path=res_4,
+        data=json.dumps(
+            {
+                "owner": "own-4",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+    r4 = _ReservationRenewer(
+        storage=storage,
+        project_slug="prop-proj",
+        res_rel=res_4,
+        lock_rel=lock_4,
+        owner_token="own-4",
+        ttl_seconds=5.0,
+    )
+    r4.start()
+    r4.stop()
+    assert not r4._thread.is_alive()
+    assert r4._shutdown_acknowledged is True
+    _ = svc_mod

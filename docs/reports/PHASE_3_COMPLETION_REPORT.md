@@ -21,7 +21,7 @@ Phase 3 implements deterministic dataset validation, non-destructive deduplicati
 
 - `ruff check app worker tests`: `All checks passed!`
 - `mypy app worker` (strict): `Success: no issues found in 107 source files`
-- `pytest -v`: **64 passed**, 6 warnings
+- `pytest -v`: **65 passed**, 6 warnings
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): **4 passed**
 - `npm run build` (`tsc -b && vite build`): Passed

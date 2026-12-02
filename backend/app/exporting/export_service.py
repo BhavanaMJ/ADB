@@ -114,24 +114,27 @@ class _ReservationRenewer:
         self._thread.start()
 
     def stop(self, timeout_seconds: float = 5.0) -> None:
-        """Stop the renewer and guarantee thread termination before returning.
+        """Stop the renewer, guarantee termination, and propagate any recorded failure.
 
         Raises `ExportEngineError` if the thread remains alive after `timeout_seconds`
         so callers defer cleanup/release instead of racing with a live renewer.
+        If the thread has terminated and a renewal failure or ownership loss was
+        recorded, propagates that original typed exception without acknowledging a
+        clean shutdown.
         """
         with self._stop_lock:
             self._stop.set()
             if self._thread.is_alive():
                 self._thread.join(timeout=timeout_seconds)
             if self._thread.is_alive():
-                err = ExportEngineError(
+                raise ExportEngineError(
                     f"Reservation lease renewer for {self._res_rel!r} did not terminate "
                     f"within {timeout_seconds:.1f}s; deferring cleanup and reservation release "
                     "to prevent concurrent reservation access."
                 )
-                self._record_failure(err)
-                raise err
             with self._state_lock:
+                if self._failure is not None:
+                    raise self._failure
                 self._shutdown_acknowledged = True
 
     def _record_failure(self, exc: ExportEngineError) -> None:
@@ -829,12 +832,25 @@ class ExportService:
             try:
                 renewer.stop()
             except ExportEngineError as stop_exc:
-                # Renewer is still alive: never run cleanup/release concurrently.
-                logger.error(
-                    "Renewer failed to terminate for %s; deferring cleanup/release: %s",
-                    reservation_rel,
-                    stop_exc,
-                )
+                if renewer._thread.is_alive():
+                    # Renewer is still alive: never run cleanup/release concurrently.
+                    logger.error(
+                        "Renewer failed to terminate for %s; deferring cleanup/release: %s",
+                        reservation_rel,
+                        stop_exc,
+                    )
+                else:
+                    # Renewer has terminated, but recorded a failure/ownership loss.
+                    if before_cleanup_hook is not None:
+                        before_cleanup_hook()
+                    self._cleanup_and_release_if_owned(
+                        storage=storage,
+                        project_slug=project_slug,
+                        res_rel=reservation_rel,
+                        lock_rel=lock_rel,
+                        owner_token=owner_token,
+                        created_paths=created_paths,
+                    )
                 if primary_exc is None:
                     raise stop_exc
                 with contextlib.suppress(Exception):
