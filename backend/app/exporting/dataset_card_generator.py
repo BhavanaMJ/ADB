@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from app.exporting._immutable import save_immutable_bytes
 from app.registries import DatasetSchemaDefinition
 from app.storage import StorageService
 
@@ -203,7 +204,14 @@ class DatasetCardGenerator:
         project_slug: str,
         content: str,
         relative_path: str = "07_packaging/README.md",
+        created_paths: list[str] | None = None,
     ) -> str:
-        """Persist dataset card deterministically to the project workspace."""
-        storage.save_file(project_slug, relative_path, content, overwrite=True)
+        """Persist dataset card immutably to the project workspace."""
+        save_immutable_bytes(
+            storage=storage,
+            project_slug=project_slug,
+            relative_path=relative_path,
+            data=content.encode("utf-8"),
+            created_paths=created_paths,
+        )
         return relative_path

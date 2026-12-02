@@ -69,8 +69,142 @@ class SchemaValidator:
         "SCHEMA_FIELD_TYPE",
         "SCHEMA_MIN_LENGTH",
         "SCHEMA_ALLOWED_VALUES",
+        "SCHEMA_NESTED_CONSTRAINT",
         "SCHEMA_EXTRA_FIELDS",
     )
+
+    def _validate_field_value(
+        self,
+        *,
+        spec: SchemaFieldSpec,
+        value: Any,
+        field_path: str,
+        rec_id: str,
+        idx: int,
+        findings: list[ValidationFinding],
+        invalid_indices: set[int],
+    ) -> None:
+        """Recursively validate scalar, array, and object field constraints."""
+        if not _matches_schema_type(value, spec.field_type):
+            invalid_indices.add(idx)
+            findings.append(
+                ValidationFinding(
+                    rule_id="SCHEMA_FIELD_TYPE",
+                    severity=FindingSeverity.ERROR,
+                    record_id=rec_id,
+                    field=field_path,
+                    message=(
+                        f"Field {field_path!r} expected type {spec.field_type}, "
+                        f"got {type(value).__name__}."
+                    ),
+                    recommended_correction=f"Convert field {field_path!r} to {spec.field_type}.",
+                    blocking=True,
+                )
+            )
+            return
+
+        if (
+            spec.field_type == "string"
+            and spec.min_length is not None
+            and len(value) < spec.min_length
+        ):
+            invalid_indices.add(idx)
+            findings.append(
+                ValidationFinding(
+                    rule_id="SCHEMA_MIN_LENGTH",
+                    severity=FindingSeverity.ERROR,
+                    record_id=rec_id,
+                    field=field_path,
+                    message=(
+                        f"Field {field_path!r} length {len(value)} is below "
+                        f"minimum length {spec.min_length}."
+                    ),
+                    recommended_correction=(
+                        f"Provide at least {spec.min_length} characters for {field_path!r}."
+                    ),
+                    blocking=True,
+                )
+            )
+
+        if spec.allowed_values is not None and str(value) not in spec.allowed_values:
+            invalid_indices.add(idx)
+            findings.append(
+                ValidationFinding(
+                    rule_id="SCHEMA_ALLOWED_VALUES",
+                    severity=FindingSeverity.ERROR,
+                    record_id=rec_id,
+                    field=field_path,
+                    message=(
+                        f"Field {field_path!r} value {value!r} is not in allowed values "
+                        f"{spec.allowed_values}."
+                    ),
+                    recommended_correction=(
+                        f"Set {field_path!r} to one of {spec.allowed_values}."
+                    ),
+                    blocking=True,
+                )
+            )
+
+        if spec.field_type == "object" and spec.properties:
+            for prop_name, prop_spec in spec.properties.items():
+                prop_path = f"{field_path}.{prop_name}"
+                if prop_name not in value or value[prop_name] is None:
+                    is_null = prop_name in value and value[prop_name] is None
+                    if prop_spec.required or (is_null and not prop_spec.nullable):
+                        invalid_indices.add(idx)
+                        findings.append(
+                            ValidationFinding(
+                                rule_id="SCHEMA_REQUIRED_FIELD_MISSING",
+                                severity=FindingSeverity.ERROR,
+                                record_id=rec_id,
+                                field=prop_path,
+                                message=f"Missing or null nested property {prop_path!r}.",
+                                recommended_correction=(
+                                    f"Populate non-null value for nested property {prop_path!r}."
+                                ),
+                                blocking=True,
+                            )
+                        )
+                    continue
+                self._validate_field_value(
+                    spec=prop_spec,
+                    value=value[prop_name],
+                    field_path=prop_path,
+                    rec_id=rec_id,
+                    idx=idx,
+                    findings=findings,
+                    invalid_indices=invalid_indices,
+                )
+
+        if spec.field_type == "array" and spec.items is not None:
+            for elem_idx, elem in enumerate(value):
+                elem_path = f"{field_path}[{elem_idx}]"
+                if elem is None:
+                    if not spec.items.nullable:
+                        invalid_indices.add(idx)
+                        findings.append(
+                            ValidationFinding(
+                                rule_id="SCHEMA_NESTED_CONSTRAINT",
+                                severity=FindingSeverity.ERROR,
+                                record_id=rec_id,
+                                field=elem_path,
+                                message=f"Array element {elem_path!r} cannot be null.",
+                                recommended_correction=(
+                                    f"Provide a non-null {spec.items.field_type} at {elem_path!r}."
+                                ),
+                                blocking=True,
+                            )
+                        )
+                    continue
+                self._validate_field_value(
+                    spec=spec.items,
+                    value=elem,
+                    field_path=elem_path,
+                    rec_id=rec_id,
+                    idx=idx,
+                    findings=findings,
+                    invalid_indices=invalid_indices,
+                )
 
     def validate(
         self,
@@ -181,68 +315,15 @@ class SchemaValidator:
                         )
                     continue
 
-                value = record[spec.name]
-                if not _matches_schema_type(value, spec.field_type):
-                    invalid_indices.add(idx)
-                    findings.append(
-                        ValidationFinding(
-                            rule_id="SCHEMA_FIELD_TYPE",
-                            severity=FindingSeverity.ERROR,
-                            record_id=rec_id,
-                            field=spec.name,
-                            message=(
-                                f"Field {spec.name!r} expected type {spec.field_type}, "
-                                f"got {type(value).__name__}."
-                            ),
-                            recommended_correction=(
-                                f"Convert field {spec.name!r} to {spec.field_type}."
-                            ),
-                            blocking=True,
-                        )
-                    )
-                    continue
-
-                if (
-                    spec.field_type == "string"
-                    and spec.min_length is not None
-                    and len(value) < spec.min_length
-                ):
-                    invalid_indices.add(idx)
-                    findings.append(
-                        ValidationFinding(
-                            rule_id="SCHEMA_MIN_LENGTH",
-                            severity=FindingSeverity.ERROR,
-                            record_id=rec_id,
-                            field=spec.name,
-                            message=(
-                                f"Field {spec.name!r} length {len(value)} is below "
-                                f"minimum length {spec.min_length}."
-                            ),
-                            recommended_correction=(
-                                f"Provide at least {spec.min_length} characters for {spec.name!r}."
-                            ),
-                            blocking=True,
-                        )
-                    )
-
-                if spec.allowed_values is not None and str(value) not in spec.allowed_values:
-                    invalid_indices.add(idx)
-                    findings.append(
-                        ValidationFinding(
-                            rule_id="SCHEMA_ALLOWED_VALUES",
-                            severity=FindingSeverity.ERROR,
-                            record_id=rec_id,
-                            field=spec.name,
-                            message=(
-                                f"Field {spec.name!r} value {value!r} is not in allowed values "
-                                f"{spec.allowed_values}."
-                            ),
-                            recommended_correction=(
-                                f"Set {spec.name!r} to one of {spec.allowed_values}."
-                            ),
-                            blocking=True,
-                        )
-                    )
+                self._validate_field_value(
+                    spec=spec,
+                    value=record[spec.name],
+                    field_path=spec.name,
+                    rec_id=rec_id,
+                    idx=idx,
+                    findings=findings,
+                    invalid_indices=invalid_indices,
+                )
 
             extra_keys = sorted(k for k in record if k not in declared_fields)
             if extra_keys:
@@ -274,3 +355,4 @@ class SchemaValidator:
                 )
 
         return findings, invalid_indices
+

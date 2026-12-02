@@ -1,9 +1,10 @@
-"""Deterministic UTF-8 JSONL exporter with round-trip line verification."""
+"""Deterministic UTF-8 JSONL exporter with immutable writes and round-trip verification."""
 
 import hashlib
 import json
 from typing import Any
 
+from app.exporting._immutable import save_immutable_bytes
 from app.exporting.exceptions import ExportEngineError
 from app.exporting.models import ExportedFileInfo
 from app.storage import StorageService
@@ -20,8 +21,9 @@ class JsonlExporter:
         records: list[dict[str, Any]],
         relative_path: str = "07_packaging/jsonl/dataset.jsonl",
         split: str = "full",
+        created_paths: list[str] | None = None,
     ) -> ExportedFileInfo:
-        """Write records as UTF-8 JSONL, re-read, and verify every line and SHA-256."""
+        """Write records as UTF-8 JSONL immutably, re-read, and verify every line and SHA-256."""
         lines: list[str] = []
         for idx, record in enumerate(records):
             if not isinstance(record, dict):
@@ -38,7 +40,13 @@ class JsonlExporter:
                 ) from exc
 
         payload = ("\n".join(lines) + "\n") if lines else ""
-        meta = storage.save_file(project_slug, relative_path, payload, overwrite=True)
+        meta, _ = save_immutable_bytes(
+            storage=storage,
+            project_slug=project_slug,
+            relative_path=relative_path,
+            data=payload.encode("utf-8"),
+            created_paths=created_paths,
+        )
 
         # Round-trip verification
         raw_bytes = storage.read_file(project_slug, relative_path)
@@ -79,6 +87,7 @@ class JsonlExporter:
         full_records: list[dict[str, Any]],
         splits: dict[str, list[dict[str, Any]]] | None = None,
         base_dir: str = "07_packaging/jsonl",
+        created_paths: list[str] | None = None,
     ) -> list[ExportedFileInfo]:
         """Export full dataset JSONL and optional split-specific JSONL files."""
         exported = [
@@ -88,6 +97,7 @@ class JsonlExporter:
                 records=full_records,
                 relative_path=f"{base_dir}/dataset.jsonl",
                 split="full",
+                created_paths=created_paths,
             )
         ]
         if splits:
@@ -101,6 +111,7 @@ class JsonlExporter:
                         records=split_rows,
                         relative_path=f"{base_dir}/{split_name}.jsonl",
                         split=split_name,
+                        created_paths=created_paths,
                     )
                 )
         return exported

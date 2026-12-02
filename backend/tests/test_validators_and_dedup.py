@@ -243,3 +243,119 @@ def test_deduplication_exact_normalized_near_and_idempotency(tmp_path: Path) -> 
     assert len(rejected_lines) == 2
     audit_data = json.loads(storage.read_file("dedup-proj", paths1["deduplication_audit"]))
     assert len(audit_data["audit_entries"]) == 3
+
+
+def test_nested_schema_validation_and_malformed_records(tmp_path: Path) -> None:
+    """Validate nested object properties, array items, nullability, and malformed records."""
+    schemas_dir = tmp_path / "nested_schemas"
+    schemas_dir.mkdir()
+    (schemas_dir / "nested.v1.json").write_text(
+        json.dumps(
+            {
+                "schema_id": "nested",
+                "version": "v1",
+                "title": "Nested Schema",
+                "description": "Schema with nested object and array item constraints",
+                "fields": [
+                    {
+                        "name": "record_id",
+                        "field_type": "string",
+                        "required": True,
+                        "min_length": 1,
+                    },
+                    {
+                        "name": "meta",
+                        "field_type": "object",
+                        "required": True,
+                        "properties": {
+                            "author": {
+                                "name": "author",
+                                "field_type": "string",
+                                "required": True,
+                                "min_length": 2,
+                            },
+                            "tier": {
+                                "name": "tier",
+                                "field_type": "string",
+                                "required": True,
+                                "allowed_values": ["free", "standard"],
+                            },
+                            "notes": {
+                                "name": "notes",
+                                "field_type": "string",
+                                "required": False,
+                                "nullable": True,
+                            },
+                            "retries": {
+                                "name": "retries",
+                                "field_type": "integer",
+                                "required": True,
+                            },
+                        },
+                    },
+                    {
+                        "name": "tags",
+                        "field_type": "array",
+                        "required": True,
+                        "items": {
+                            "name": "tag",
+                            "field_type": "string",
+                            "min_length": 2,
+                            "nullable": False,
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = SchemaRegistry(schemas_dir)
+    pipeline = ValidationPipeline()
+
+    # Valid nested record (including nullable nested property set to None)
+    ok_report = pipeline.validate(
+        schema_registry=reg,
+        schema_id="nested",
+        records=[
+            {
+                "record_id": "n-1",
+                "meta": {"author": "Alice", "tier": "free", "notes": None, "retries": 2},
+                "tags": ["qa", "local"],
+            }
+        ],
+    )
+    assert ok_report.passed is True
+
+    # Invalid nested cases + malformed non-dict record
+    bad_report = pipeline.validate(
+        schema_registry=reg,
+        schema_id="nested",
+        records=[
+            "not-a-dict",
+            {
+                "record_id": "n-2",
+                "meta": {
+                    "author": "A",  # min_length fail
+                    "tier": "enterprise",  # allowed_values fail
+                    "retries": True,  # bool must not pass integer
+                    # missing required "author"? no, present; test missing below
+                },
+                "tags": [123, None],  # invalid item type + disallowed null
+            },
+            {
+                "record_id": "n-3",
+                "meta": {"tier": "free", "retries": 1},  # missing required nested "author"
+                "tags": ["ok"],
+            },
+        ],
+    )
+    assert bad_report.passed is False
+    assert bad_report.invalid_records == 3
+    rules = {f.rule_id for f in bad_report.findings}
+    assert "SCHEMA_INVALID_RECORD_STRUCTURE" in rules
+    assert "SCHEMA_MIN_LENGTH" in rules
+    assert "SCHEMA_ALLOWED_VALUES" in rules
+    assert "SCHEMA_FIELD_TYPE" in rules
+    assert "SCHEMA_NESTED_CONSTRAINT" in rules
+    assert "SCHEMA_REQUIRED_FIELD_MISSING" in rules
+

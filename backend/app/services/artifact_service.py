@@ -1,4 +1,4 @@
-"""Service layer for DatasetArtifact persistence, safe downloads, and report retrieval."""
+"""Service layer for workflow-scoped DatasetArtifact persistence, integrity, and reports."""
 
 import hashlib
 import json
@@ -15,8 +15,14 @@ from app.database.repositories import (
     ProjectRepository,
     WorkflowRepository,
 )
-from app.exporting import ChatGPTReviewResult, ReviewPackageError, ReviewPackageGenerator
-from app.storage import LocalStorage, StorageService
+from app.exporting import (
+    ImportedReviewEnvelope,
+    ReviewAcceptanceRecord,
+    ReviewAcceptanceRequest,
+    ReviewPackageError,
+    ReviewPackageGenerator,
+)
+from app.storage import LocalStorage, StorageService, workflow_artifact_prefix
 from app.storage.exceptions import FileNotFoundStorageError, PathTraversalError
 
 _BLOCKED_DOWNLOAD_PATTERNS = (
@@ -38,6 +44,10 @@ class ArtifactSecurityError(Exception):
     """Raised when a download targets a forbidden or unsafe path."""
 
 
+class ArtifactIntegrityError(Exception):
+    """Raised when a stored artifact file's SHA-256 does not match its DB checksum."""
+
+
 def _guess_mime_type(relative_path: str) -> str:
     lower = relative_path.lower()
     if lower.endswith(".jsonl"):
@@ -55,7 +65,7 @@ def _guess_mime_type(relative_path: str) -> str:
 
 
 class ArtifactService:
-    """Manages durable DatasetArtifact rows and safe retrieval of workspace reports."""
+    """Manages workflow-scoped DatasetArtifact rows, download integrity, and reports."""
 
     def __init__(self, db: Session, storage: StorageService) -> None:
         self._db = db
@@ -96,6 +106,33 @@ class ArtifactService:
         self._db.commit()
         return artifact
 
+    def _find_latest_export_manifest_path(self, project_slug: str, prefix: str) -> str | None:
+        """Find the latest versioned export_manifest.json under workflow packaging."""
+        packaging_prefix = f"{prefix}07_packaging"
+        try:
+            files = self._storage.list_files(project_slug, packaging_prefix)
+        except Exception:
+            return None
+
+        best_ver = -1
+        best_path: str | None = None
+        for f in files:
+            rel = f.relative_path
+            if not rel.endswith("/export_manifest.json"):
+                continue
+            if "/huggingface/" in rel:
+                continue
+            parts = rel.split("/")
+            # Expect .../07_packaging/v{N}/export_manifest.json
+            ver = 0
+            for part in parts:
+                if part.startswith("v") and part[1:].isdigit():
+                    ver = int(part[1:])
+            if ver >= best_ver:
+                best_ver = ver
+                best_path = rel
+        return best_path
+
     def sync_workflow_artifacts(
         self,
         *,
@@ -107,116 +144,127 @@ class ArtifactService:
         benchmark_summary: dict[str, Any] | None = None,
         export_summary: dict[str, Any] | None = None,
     ) -> list[DatasetArtifact]:
-        """Idempotently register all standard Phase 3 workspace artifacts that exist."""
+        """Idempotently register all workflow-scoped Phase 3 artifacts that exist."""
+        wf_id_str = str(workflow_run_id)
+        prefix = workflow_artifact_prefix(wf_id_str)
         candidates: list[tuple[ArtifactType, str, str, int | None, dict[str, Any]]] = [
             (
                 ArtifactType.GENERATION,
                 "jsonl",
-                "03_generation/rejected/duplicate_records.jsonl",
+                f"{prefix}03_generation/rejected/duplicate_records.jsonl",
                 None,
                 deduplication_summary or {},
             ),
             (
                 ArtifactType.QUALITY,
                 "json",
-                "04_quality/validation_report.json",
+                f"{prefix}04_quality/validation_report.json",
                 (validation_summary or {}).get("total_records"),
                 validation_summary or {},
             ),
             (
                 ArtifactType.QUALITY,
                 "markdown",
-                "04_quality/validation_report.md",
+                f"{prefix}04_quality/validation_report.md",
                 None,
                 {},
             ),
             (
                 ArtifactType.QUALITY,
                 "json",
-                "04_quality/deduplication_report.json",
+                f"{prefix}04_quality/deduplication_report.json",
                 (deduplication_summary or {}).get("accepted_record_count"),
                 deduplication_summary or {},
             ),
             (
                 ArtifactType.QUALITY,
                 "json",
-                "06_audit/deduplication_audit.json",
+                f"{prefix}06_audit/deduplication_audit.json",
                 None,
                 {},
             ),
             (
                 ArtifactType.BENCHMARK,
                 "json",
-                "05_benchmark/dataset_profile.json",
+                f"{prefix}05_benchmark/dataset_profile.json",
                 (benchmark_summary or {}).get("total_records"),
                 {},
             ),
             (
                 ArtifactType.BENCHMARK,
                 "json",
-                "05_benchmark/benchmark_report.json",
+                f"{prefix}05_benchmark/benchmark_report.json",
                 (benchmark_summary or {}).get("total_records"),
                 benchmark_summary or {},
             ),
             (
                 ArtifactType.BENCHMARK,
                 "markdown",
-                "05_benchmark/benchmark_report.md",
+                f"{prefix}05_benchmark/benchmark_report.md",
                 None,
                 {},
-            ),
-            (
-                ArtifactType.PACKAGING,
-                "markdown",
-                "07_packaging/README.md",
-                None,
-                {},
-            ),
-            (
-                ArtifactType.PACKAGING,
-                "json",
-                "07_packaging/export_manifest.json",
-                None,
-                export_summary or {},
             ),
             (
                 ArtifactType.CHATGPT_REVIEW,
                 "zip",
-                "08_chatgpt_review/chatgpt_review_package.zip",
+                f"{prefix}08_chatgpt_review/chatgpt_review_package.zip",
                 None,
                 {},
             ),
             (
                 ArtifactType.CHATGPT_REVIEW,
                 "json",
-                "08_chatgpt_review/CHATGPT_REVIEW_RESULT.schema.json",
+                f"{prefix}08_chatgpt_review/CHATGPT_REVIEW_RESULT.schema.json",
                 None,
                 {},
             ),
         ]
 
-        # Also include all files listed in export_manifest.json if present
-        try:
-            manifest_raw = self._storage.read_file(
-                project_slug, "07_packaging/export_manifest.json"
-            )
-            manifest_data = json.loads(manifest_raw.decode("utf-8"))
-            for finfo in manifest_data.get("files", []):
-                rel = str(finfo.get("relative_path", ""))
-                fmt = str(finfo.get("format", "unknown"))
-                rec_count = finfo.get("record_count")
-                if rel:
+        manifest_rel = self._find_latest_export_manifest_path(project_slug, prefix)
+        if manifest_rel is not None:
+            try:
+                manifest_raw = self._storage.read_file(project_slug, manifest_rel)
+                manifest_data = json.loads(manifest_raw.decode("utf-8"))
+                export_ver = manifest_data.get("export_version", 1)
+                card_ref = manifest_data.get("dataset_card_ref")
+                if isinstance(card_ref, str) and card_ref:
                     candidates.append(
                         (
                             ArtifactType.PACKAGING,
-                            fmt,
-                            rel,
-                            int(rec_count) if rec_count is not None else None,
-                            {"split": finfo.get("split", "full")},
+                            "markdown",
+                            card_ref,
+                            None,
+                            {"export_version": export_ver},
                         )
                     )
-        except Exception:
-            pass
+                candidates.append(
+                    (
+                        ArtifactType.PACKAGING,
+                        "json",
+                        manifest_rel,
+                        None,
+                        {"export_version": export_ver, **(export_summary or {})},
+                    )
+                )
+                for finfo in manifest_data.get("files", []):
+                    rel = str(finfo.get("relative_path", ""))
+                    fmt = str(finfo.get("format", "unknown"))
+                    rec_count = finfo.get("record_count")
+                    if rel:
+                        candidates.append(
+                            (
+                                ArtifactType.PACKAGING,
+                                fmt,
+                                rel,
+                                int(rec_count) if rec_count is not None else None,
+                                {
+                                    "split": finfo.get("split", "full"),
+                                    "export_version": export_ver,
+                                },
+                            )
+                        )
+            except Exception:
+                pass
 
         registered: list[DatasetArtifact] = []
         seen_paths: set[str] = set()
@@ -262,7 +310,7 @@ class ArtifactService:
     def get_downloadable_artifact(
         self, artifact_id: uuid.UUID
     ) -> tuple[DatasetArtifact, bytes]:
-        """Validate safety of artifact path and return (artifact, file_bytes)."""
+        """Validate safety and SHA-256 integrity of artifact before returning bytes."""
         artifact = self.get_artifact(artifact_id)
         lower_path = artifact.relative_path.lower()
         if any(pat in lower_path for pat in _BLOCKED_DOWNLOAD_PATTERNS):
@@ -283,12 +331,19 @@ class ArtifactService:
                 raise ArtifactNotFoundError(
                     f"Artifact file {artifact.relative_path!r} missing from workspace"
                 )
-            return artifact, resolved.read_bytes()
+            data = resolved.read_bytes()
+        else:
+            try:
+                data = self._storage.read_file(project.slug, artifact.relative_path)
+            except FileNotFoundStorageError as exc:
+                raise ArtifactNotFoundError(str(exc)) from exc
 
-        try:
-            data = self._storage.read_file(project.slug, artifact.relative_path)
-        except FileNotFoundStorageError as exc:
-            raise ArtifactNotFoundError(str(exc)) from exc
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if actual_sha != artifact.sha256_checksum:
+            raise ArtifactIntegrityError(
+                f"Integrity mismatch for artifact {artifact.id}: "
+                f"expected sha256={artifact.sha256_checksum}, actual={actual_sha}"
+            )
         return artifact, data
 
     def _get_workflow_and_project(self, workflow_run_id: uuid.UUID) -> tuple[WorkflowRun, Project]:
@@ -310,11 +365,12 @@ class ArtifactService:
 
     def get_workflow_quality(self, workflow_run_id: uuid.UUID) -> dict[str, Any]:
         run, project = self._get_workflow_and_project(workflow_run_id)
+        prefix = workflow_artifact_prefix(str(run.id))
         validation_report = self._read_json_optional(
-            project.slug, "04_quality/validation_report.json"
+            project.slug, f"{prefix}04_quality/validation_report.json"
         )
         deduplication_report = self._read_json_optional(
-            project.slug, "04_quality/deduplication_report.json"
+            project.slug, f"{prefix}04_quality/deduplication_report.json"
         )
         return {
             "workflow_run_id": str(run.id),
@@ -326,11 +382,12 @@ class ArtifactService:
 
     def get_workflow_benchmark(self, workflow_run_id: uuid.UUID) -> dict[str, Any]:
         run, project = self._get_workflow_and_project(workflow_run_id)
+        prefix = workflow_artifact_prefix(str(run.id))
         benchmark_report = self._read_json_optional(
-            project.slug, "05_benchmark/benchmark_report.json"
+            project.slug, f"{prefix}05_benchmark/benchmark_report.json"
         )
         dataset_profile = self._read_json_optional(
-            project.slug, "05_benchmark/dataset_profile.json"
+            project.slug, f"{prefix}05_benchmark/dataset_profile.json"
         )
         return {
             "workflow_run_id": str(run.id),
@@ -342,14 +399,27 @@ class ArtifactService:
 
     def get_workflow_exports(self, workflow_run_id: uuid.UUID) -> dict[str, Any]:
         run, project = self._get_workflow_and_project(workflow_run_id)
-        manifest = self._read_json_optional(project.slug, "07_packaging/export_manifest.json")
-        review_result = self._read_json_optional(
-            project.slug, "08_chatgpt_review/CHATGPT_REVIEW_RESULT.json"
+        wf_id = str(run.id)
+        prefix = workflow_artifact_prefix(wf_id)
+        manifest_rel = self._find_latest_export_manifest_path(project.slug, prefix)
+        manifest = (
+            self._read_json_optional(project.slug, manifest_rel)
+            if manifest_rel is not None
+            else None
+        )
+        review_envelope = self._read_json_optional(
+            project.slug,
+            ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.RESULT_NAME),
+        )
+        acceptance_record = self._read_json_optional(
+            project.slug,
+            ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.ACCEPTANCE_NAME),
         )
         history: list[dict[str, Any]] = []
         try:
             raw_hist = self._storage.read_file(
-                project.slug, "08_chatgpt_review/review_history.json"
+                project.slug,
+                ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.HISTORY_NAME),
             ).decode("utf-8")
             parsed = json.loads(raw_hist)
             if isinstance(parsed, list):
@@ -359,17 +429,25 @@ class ArtifactService:
 
         review_package_exists = False
         review_package_checksum: str | None = None
+        pkg_rel = ReviewPackageGenerator.scoped_path(wf_id, ReviewPackageGenerator.PACKAGE_NAME)
         try:
-            pkg_bytes = self._storage.read_file(
-                project.slug, ReviewPackageGenerator.PACKAGE_PATH
-            )
+            pkg_bytes = self._storage.read_file(project.slug, pkg_rel)
             review_package_exists = True
             review_package_checksum = hashlib.sha256(pkg_bytes).hexdigest()
         except Exception:
             pass
 
-        if review_result is not None:
-            review_state = f"review_{review_result.get('review_status', 'imported')}"
+        if (
+            acceptance_record is not None
+            and review_envelope is not None
+            and acceptance_record.get("review_result_id") == review_envelope.get("review_result_id")
+            and acceptance_record.get("confirm_operator_reviewed") is True
+        ):
+            review_state = "review_accepted"
+        elif review_envelope is not None:
+            review_state = str(
+                review_envelope.get("review_state", "review_result_imported_unverified")
+            )
         elif review_package_exists:
             review_state = "review_pending"
         else:
@@ -377,14 +455,15 @@ class ArtifactService:
 
         artifacts = self._artifacts.list_by_workflow(workflow_run_id)
         return {
-            "workflow_run_id": str(run.id),
+            "workflow_run_id": wf_id,
             "project_id": str(project.id),
             "status": run.status.value,
             "export_manifest": manifest,
             "review_package_exists": review_package_exists,
             "review_package_checksum": review_package_checksum,
             "review_state": review_state,
-            "latest_review_result": review_result,
+            "latest_review_result": review_envelope,
+            "latest_acceptance": acceptance_record,
             "review_history": history,
             "artifacts": artifacts,
         }
@@ -393,14 +472,15 @@ class ArtifactService:
         self,
         workflow_run_id: uuid.UUID,
         payload: dict[str, Any],
-    ) -> ChatGPTReviewResult:
+    ) -> ImportedReviewEnvelope:
         run, project = self._get_workflow_and_project(workflow_run_id)
+        wf_id = str(run.id)
         generator = ReviewPackageGenerator()
         try:
-            result = generator.validate_and_import_result(
+            envelope = generator.validate_and_import_result(
                 storage=self._storage,
                 project_slug=project.slug,
-                workflow_id=str(run.id),
+                workflow_id=wf_id,
                 payload=payload,
             )
         except ReviewPackageError:
@@ -412,11 +492,52 @@ class ArtifactService:
             workflow_run_id=run.id,
             artifact_type=ArtifactType.CHATGPT_REVIEW,
             artifact_format="json",
-            relative_path=ReviewPackageGenerator.RESULT_PATH,
+            relative_path=ReviewPackageGenerator.scoped_path(
+                wf_id, ReviewPackageGenerator.RESULT_NAME
+            ),
             summary_metadata={
-                "review_status": result.review_status,
-                "review_performed": result.review_performed,
+                "review_result_id": envelope.review_result_id,
+                "review_state": envelope.review_state,
+                "verified_by_operator": False,
+                "accepted": False,
                 "commercial_ready": False,
             },
         )
-        return result
+        return envelope
+
+    def accept_review_result(
+        self,
+        workflow_run_id: uuid.UUID,
+        request: ReviewAcceptanceRequest,
+    ) -> ReviewAcceptanceRecord:
+        run, project = self._get_workflow_and_project(workflow_run_id)
+        wf_id = str(run.id)
+        generator = ReviewPackageGenerator()
+        try:
+            record = generator.accept_review_result(
+                storage=self._storage,
+                project_slug=project.slug,
+                workflow_id=wf_id,
+                request=request,
+            )
+        except ReviewPackageError:
+            raise
+
+        self.register_workspace_file(
+            project_id=project.id,
+            project_slug=project.slug,
+            workflow_run_id=run.id,
+            artifact_type=ArtifactType.CHATGPT_REVIEW,
+            artifact_format="json",
+            relative_path=ReviewPackageGenerator.scoped_path(
+                wf_id, ReviewPackageGenerator.ACCEPTANCE_NAME
+            ),
+            summary_metadata={
+                "acceptance_id": record.acceptance_id,
+                "review_result_id": record.review_result_id,
+                "operator_id": record.operator_id,
+                "commercial_ready": False,
+                "release_ready": False,
+            },
+        )
+        return record

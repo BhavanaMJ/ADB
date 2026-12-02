@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.registries import SchemaRegistry
-from app.storage import StorageService
+from app.storage import StorageService, workflow_artifact_prefix
 from app.validators.models import (
     ExtraFieldPolicy,
     FindingSeverity,
@@ -171,8 +171,9 @@ class ValidationPipeline:
         report: ValidationReport,
     ) -> dict[str, str]:
         """Persist JSON and Markdown validation reports idempotently."""
-        json_rel = "04_quality/validation_report.json"
-        md_rel = "04_quality/validation_report.md"
+        prefix = workflow_artifact_prefix(report.workflow_id)
+        json_rel = f"{prefix}04_quality/validation_report.json"
+        md_rel = f"{prefix}04_quality/validation_report.md"
         storage.save_file(
             project_slug,
             json_rel,
@@ -186,3 +187,4 @@ class ValidationPipeline:
             overwrite=True,
         )
         return {"validation_json": json_rel, "validation_markdown": md_rel}
+

@@ -1,6 +1,6 @@
 # Dataset Card Generator
 
-`DatasetCardGenerator` (`backend/app/exporting/dataset_card_generator.py`) deterministically generates `07_packaging/README.md` from verified project, schema, provenance, validation, deduplication, and benchmark metadata.
+`DatasetCardGenerator` (`backend/app/exporting/dataset_card_generator.py`) deterministically generates `workflows/{workflow_id}/07_packaging/v{N}/README.md` from verified project, schema, provenance, validation, deduplication, and benchmark metadata.
 
 ## Required Sections
 
@@ -11,3 +11,4 @@ Includes all 23 sections: title, short description, purpose, intended use, out-o
 - Unknown sources, citations, or maintainers render as `Not provided`.
 - Unverified licenses render as `Unverified / Not provided (commercial_ready=false)`.
 - Synthetic records are explicitly distinguished from sourced records and never claimed as factual ground truth.
+

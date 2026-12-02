@@ -58,6 +58,7 @@ export function ArtifactExplorerPanel({
                           {item.relative_path}
                         </p>
                         <p className="text-[11px] text-slate-400">
+                          wf={item.workflow_run_id.slice(0, 8)} ·{" "}
                           {item.artifact_format} · {item.file_size} B · v
                           {item.version} · sha256:{" "}
                           {item.sha256_checksum.slice(0, 12)}...

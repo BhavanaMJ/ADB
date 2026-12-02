@@ -1,5 +1,7 @@
 """Centralized dataset schema discovery, loading, and Pydantic validation."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
 from typing import Any, Literal
@@ -15,9 +17,15 @@ class SchemaFieldSpec(BaseModel):
     name: str = Field(min_length=1)
     field_type: Literal["string", "integer", "number", "boolean", "array", "object"]
     required: bool = True
+    nullable: bool = False
     description: str = ""
     min_length: int | None = Field(default=None, ge=0)
     allowed_values: list[str] | None = None
+    properties: dict[str, SchemaFieldSpec] | None = None
+    items: SchemaFieldSpec | None = None
+
+
+SchemaFieldSpec.model_rebuild()
 
 
 class DatasetSchemaDefinition(BaseModel):

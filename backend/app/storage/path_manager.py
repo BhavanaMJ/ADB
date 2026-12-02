@@ -73,3 +73,12 @@ class PathManager:
     def get_archive_dir(self) -> Path:
         """Return the archive directory for soft-deleted project workspaces."""
         return (self._base_dir / "_archived").resolve()
+
+
+def workflow_artifact_prefix(workflow_id: str | None) -> str:
+    """Return workflow-scoped relative path prefix, or '' for standalone invocations."""
+    if workflow_id and workflow_id != "standalone":
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", workflow_id).strip("-")
+        if safe_id:
+            return f"workflows/{safe_id}/"
+    return ""

@@ -27,12 +27,13 @@ class ExportedFileInfo(BaseModel):
 
 
 class ExportManifest(BaseModel):
-    """Comprehensive export manifest stored at 07_packaging/export_manifest.json."""
+    """Comprehensive export manifest stored under workflow-scoped 07_packaging/v{N}/."""
 
     project_id: str
     workflow_id: str
     dataset_name: str
     dataset_version: int = Field(default=1, ge=1)
+    export_version: int = Field(default=1, ge=1)
     schema_id: str
     schema_version: str
     export_timestamp: str
@@ -40,9 +41,10 @@ class ExportManifest(BaseModel):
     files: list[ExportedFileInfo] = Field(default_factory=list)
     record_counts: dict[str, int] = Field(default_factory=dict)
     split_counts: dict[str, int] = Field(default_factory=dict)
+    encoding_metadata: dict[str, Any] = Field(default_factory=dict)
     validation_report_ref: str | None = None
     benchmark_report_ref: str | None = None
-    dataset_card_ref: str = "07_packaging/README.md"
+    dataset_card_ref: str
     provenance_summary: dict[str, Any] = Field(default_factory=dict)
     exporter_version: str = "3.0.0"
     commercial_ready: bool = False
@@ -86,9 +88,49 @@ class ChatGPTReviewResult(BaseModel):
     review_performed: bool
 
 
+class ImportedReviewEnvelope(BaseModel):
+    """Audit envelope for an imported (not yet operator-accepted) external review."""
+
+    review_result_id: str
+    imported_at: str
+    verified_by_operator: bool = False
+    accepted: bool = False
+    review_state: Literal[
+        "review_result_imported_unverified",
+        "review_needs_revision",
+        "review_blocked",
+    ]
+    commercial_ready: bool = False
+    release_ready: bool = False
+    result: ChatGPTReviewResult
+
+
+class ReviewAcceptanceRequest(BaseModel):
+    """Explicit operator confirmation accepting a previously imported review result."""
+
+    review_result_id: str = Field(min_length=1)
+    review_package_checksum: str = Field(min_length=64, max_length=64)
+    operator_id: str = Field(min_length=1)
+    confirm_operator_reviewed: bool
+
+
+class ReviewAcceptanceRecord(BaseModel):
+    """Auditable record of explicit operator acceptance of an imported review result."""
+
+    acceptance_id: str
+    review_result_id: str
+    review_package_checksum: str
+    operator_id: str
+    accepted_at: str
+    confirm_operator_reviewed: bool
+    commercial_ready: bool = False
+    release_ready: bool = False
+
+
 class ExportResult(BaseModel):
     """Result summary returned by ExportService."""
 
+    export_version: int = 1
     manifest_path: str
     dataset_card_path: str
     review_package_path: str | None = None

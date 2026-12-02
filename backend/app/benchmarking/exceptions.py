@@ -7,3 +7,4 @@ class BenchmarkEngineError(Exception):
 
 class SplitGenerationError(BenchmarkEngineError):
     """Raised when dataset split configuration is invalid."""
+

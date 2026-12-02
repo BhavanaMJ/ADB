@@ -1,8 +1,9 @@
-"""Tests for JSONL, Parquet, Hugging Face, Dataset Cards, Review ZIP, and E2E APIs."""
+"""Tests for Parquet lossless round-trip, immutable exports, ZIP hardening, isolation & E2E."""
 
+import asyncio
 import hashlib
-import io
 import json
+import stat
 import uuid
 import zipfile
 from pathlib import Path
@@ -16,27 +17,30 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.artifacts import get_artifact_service
 from app.api.workflows import get_workflow_service
+from app.benchmarking import BenchmarkEngine
 from app.core.config import Settings, get_settings
 from app.database.base import Base
 from app.database.models import ArtifactType, DatasetArtifact
 from app.database.session import create_db_engine, get_db
 from app.exporting import (
-    ExportFormat,
+    ExportConflictError,
     ExportService,
     JsonlExporter,
     ParquetExporter,
     ParquetUnavailableError,
+    ReviewAcceptanceRequest,
     ReviewPackageError,
     ReviewPackageGenerator,
     safe_extract_zip,
 )
 from app.llm import ModelRouter, OllamaProvider
 from app.main import create_app
-from app.registries import SchemaRegistry
+from app.registries import DatasetSchemaDefinition, SchemaFieldSpec, SchemaRegistry
 from app.services.artifact_service import ArtifactService
 from app.services.workflow_service import WorkflowService
 from app.storage import LocalStorage, StorageService, get_storage_service
 from app.storage.exceptions import InvalidSlugError, PathTraversalError
+from app.validators import DuplicateDetector, ValidationPipeline
 from worker import WorkflowWorker, get_workflow_worker
 
 
@@ -60,153 +64,392 @@ def _sample_records() -> list[dict[str, object]]:
     ]
 
 
-def test_exporters_roundtrip_missing_pyarrow_cleanup_and_traversal(tmp_path: Path) -> None:
-    """Verify JSONL, Parquet, HuggingFace, DatasetCard, partial cleanup, and missing PyArrow."""
+def _seed_mandatory_reports(
+    *,
+    storage: StorageService,
+    project_slug: str,
+    workflow_id: str,
+    schema_reg: SchemaRegistry,
+    records: list[dict[str, object]],
+) -> None:
+    """Persist real validation, deduplication, and benchmark reports for review packaging."""
+    dedup = DuplicateDetector().run(
+        records,  # type: ignore[arg-type]
+        workflow_id=workflow_id,
+        project_id="p1",
+        dataset_name="DS",
+    )
+    DuplicateDetector.persist_report(storage, project_slug, dedup)
+    val = ValidationPipeline().validate(
+        schema_registry=schema_reg,
+        schema_id="qa-pairs",
+        records=records,
+        workflow_id=workflow_id,
+        project_id="p1",
+        dataset_name="DS",
+    )
+    ValidationPipeline.persist_report(storage, project_slug, val)
+    bench, _ = BenchmarkEngine().run(
+        records=records,  # type: ignore[arg-type]
+        dataset_name="DS",
+        dataset_type="qa-pairs",
+        schema_id="qa-pairs",
+        schema=schema_reg.load_schema("qa-pairs"),
+        valid_record_count=val.valid_records,
+        workflow_id=workflow_id,
+        project_id="p1",
+    )
+    BenchmarkEngine.persist_report(storage, project_slug, bench)
+
+
+def test_parquet_lossless_roundtrip_all_types_and_edge_cases(tmp_path: Path) -> None:
+    """Verify Parquet round-trip value reconstruction for all schema types and edge cases."""
     projects_dir = tmp_path / "projects"
     storage = StorageService(LocalStorage(projects_dir))
-    storage.create_project_workspace("exp-proj")
-    reg = SchemaRegistry(Settings().resolved_schemas_dir)
-    schema = reg.load_schema("qa-pairs")
-    records = _sample_records()
+    storage.create_project_workspace("pq-proj")
 
-    # 1. Missing PyArrow raises ParquetUnavailableError without silent fallback
+    schema = DatasetSchemaDefinition(
+        schema_id="rich",
+        version="v1",
+        title="Rich Schema",
+        description="Tests all Parquet types, nested structures, nullability, and extra fields",
+        fields=[
+            SchemaFieldSpec(name="record_id", field_type="string", required=True),
+            SchemaFieldSpec(name="count", field_type="integer", required=False, nullable=True),
+            SchemaFieldSpec(name="score", field_type="number", required=False, nullable=True),
+            SchemaFieldSpec(name="active", field_type="boolean", required=False, nullable=True),
+            SchemaFieldSpec(name="tags", field_type="array", required=True),
+            SchemaFieldSpec(name="meta", field_type="object", required=True),
+        ],
+    )
+
+    records: list[dict[str, object]] = [
+        {
+            "record_id": "unicode-αβγ-1",
+            "count": 42,
+            "score": 3.14159,
+            "active": True,
+            "tags": ["alpha", "beta"],
+            "meta": {"nested": {"k": [1, 2]}, "empty": {}},
+            "extra_info": {"note": "preserved"},
+        },
+        {
+            "record_id": "nulls-2",
+            "count": None,
+            "score": None,
+            "active": False,
+            "tags": [],
+            "meta": {},
+            "extra_info": None,
+        },
+    ]
+
+    info = ParquetExporter().export_records(
+        storage=storage,
+        project_slug="pq-proj",
+        records=records,  # type: ignore[arg-type]
+        schema=schema,
+        relative_path="07_packaging/parquet/rich.parquet",
+    )
+    assert info.verified is True
+    assert info.record_count == 2
+
+    # Empty dataset with registered schema also succeeds
+    empty_info = ParquetExporter().export_records(
+        storage=storage,
+        project_slug="pq-proj",
+        records=[],
+        schema=schema,
+        relative_path="07_packaging/parquet/empty.parquet",
+    )
+    assert empty_info.verified is True
+    assert empty_info.record_count == 0
+
+    # Missing PyArrow raises ParquetUnavailableError without silent fallback
     with (
         patch("app.exporting.parquet_exporter.importlib.import_module", side_effect=ImportError),
         pytest.raises(ParquetUnavailableError),
     ):
         ParquetExporter().export_records(
             storage=storage,
-            project_slug="exp-proj",
-            records=records,
+            project_slug="pq-proj",
+            records=records,  # type: ignore[arg-type]
             schema=schema,
         )
 
-    # 2. Path traversal & invalid slug blocked
+
+def test_immutable_exports_safe_rollback_and_versioning(tmp_path: Path) -> None:
+    """Verify v1 stays intact on failed v2 rollback, idempotent retries, and conflict errors."""
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("imm-proj")
+    reg = SchemaRegistry(Settings().resolved_schemas_dir)
+    schema = reg.load_schema("qa-pairs")
+    records_v1 = _sample_records()
+    wf_id = "wf-immutable"
+    _seed_mandatory_reports(
+        storage=storage,
+        project_slug="imm-proj",
+        workflow_id=wf_id,
+        schema_reg=reg,
+        records=records_v1,
+    )
+
+    # Path traversal & invalid slug blocked
     with pytest.raises(InvalidSlugError):
         ExportService().export_dataset(
             storage=storage,
             project_id="p1",
             project_slug="../escape",
-            workflow_id="w1",
+            workflow_id=wf_id,
             dataset_name="DS",
             dataset_type="qa-pairs",
             schema=schema,
-            records=records,
+            records=records_v1,  # type: ignore[arg-type]
         )
     with pytest.raises(PathTraversalError):
         JsonlExporter().export_records(
             storage=storage,
-            project_slug="exp-proj",
-            records=records,  # type: ignore[arg-type]
+            project_slug="imm-proj",
+            records=records_v1,  # type: ignore[arg-type]
             relative_path="../escape.jsonl",
         )
 
-    # 3. Full export with splits
-    splits = {"train": [records[0]], "validation": [records[1]]}
-    result = ExportService().export_dataset(
+    # 1. Create valid export v1
+    res_v1 = ExportService().export_dataset(
         storage=storage,
         project_id="p1",
-        project_slug="exp-proj",
-        workflow_id="w1",
-        dataset_name="TestQA",
+        project_slug="imm-proj",
+        workflow_id=wf_id,
+        dataset_name="ImmDS",
         dataset_type="qa-pairs",
-        description="Deterministic export test",
         schema=schema,
-        records=records,
-        formats=[ExportFormat.JSONL, ExportFormat.PARQUET, ExportFormat.HUGGINGFACE],
-        splits=splits,
-        configured_sources=["local-spec"],
+        records=records_v1,  # type: ignore[arg-type]
     )
-    assert result.commercial_ready is False
-    assert result.release_ready is False
-    assert result.review_package_path == "08_chatgpt_review/chatgpt_review_package.zip"
-    assert result.review_package_checksum is not None
-
-    # Verify JSONL file opens and parses
-    jsonl_bytes = storage.read_file("exp-proj", "07_packaging/jsonl/dataset.jsonl")
-    jsonl_lines = jsonl_bytes.decode("utf-8").splitlines()
-    assert len(jsonl_lines) == 2
-    assert json.loads(jsonl_lines[0])["record_id"] == "rec-1"
-
-    # Verify Parquet file opens via PyArrow and preserves schema & count
-    pq_path = projects_dir / "exp-proj" / "07_packaging/parquet/dataset.parquet"
-    table = pq.read_table(str(pq_path))
-    assert table.num_rows == 2
-    assert "question" in table.column_names
-
-    # Verify Hugging Face directory structure
-    hf_info = json.loads(
-        storage.read_file("exp-proj", "07_packaging/huggingface/dataset_info.json")
-    )
-    assert hf_info["commercial_ready"] is False
-    assert "train" in hf_info["splits"]
-    assert "validation" in hf_info["splits"]
-    assert b"## 23. Contact / Maintainer Information" in storage.read_file(
-        "exp-proj", "07_packaging/README.md"
+    assert res_v1.export_version == 1
+    v1_jsonl = storage.read_file(
+        "imm-proj", f"workflows/{wf_id}/07_packaging/v1/jsonl/dataset.jsonl"
     )
 
-    # 4. Partial export failure cleans up newly written files
+    # 2. Idempotent retry with identical records returns v1 without error or overwrite
+    res_v1_retry = ExportService().export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="imm-proj",
+        workflow_id=wf_id,
+        dataset_name="ImmDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=records_v1,  # type: ignore[arg-type]
+    )
+    assert res_v1_retry.export_version == 1
+    assert (
+        storage.read_file("imm-proj", f"workflows/{wf_id}/07_packaging/v1/jsonl/dataset.jsonl")
+        == v1_jsonl
+    )
+
+    # 3. Pinning v1 with different records raises ExportConflictError without altering v1
+    records_v2 = [records_v1[0]]
+    with pytest.raises(ExportConflictError):
+        ExportService().export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="imm-proj",
+            workflow_id=wf_id,
+            dataset_name="ImmDS",
+            dataset_type="qa-pairs",
+            export_version=1,
+            schema=schema,
+            records=records_v2,  # type: ignore[arg-type]
+        )
+    assert (
+        storage.read_file("imm-proj", f"workflows/{wf_id}/07_packaging/v1/jsonl/dataset.jsonl")
+        == v1_jsonl
+    )
+
+    # 4. Auto-versioned v2 fails halfway -> v1 stays intact, partial v2 files cleaned up
     with (
         patch.object(ParquetExporter, "export_with_splits", side_effect=RuntimeError("disk full")),
         pytest.raises(RuntimeError, match="disk full"),
     ):
-        storage.create_project_workspace("fail-proj")
         ExportService().export_dataset(
             storage=storage,
-            project_id="p2",
-            project_slug="fail-proj",
-            workflow_id="w2",
-            dataset_name="FailDS",
+            project_id="p1",
+            project_slug="imm-proj",
+            workflow_id=wf_id,
+            dataset_name="ImmDS",
             dataset_type="qa-pairs",
             schema=schema,
-            records=records,
+            records=records_v2,  # type: ignore[arg-type]
         )
-    assert not (projects_dir / "fail-proj" / "07_packaging/README.md").exists()
-    assert not (projects_dir / "fail-proj" / "07_packaging/jsonl/dataset.jsonl").exists()
+    assert (
+        storage.read_file("imm-proj", f"workflows/{wf_id}/07_packaging/v1/jsonl/dataset.jsonl")
+        == v1_jsonl
+    )
+    assert not (
+        projects_dir / "imm-proj" / f"workflows/{wf_id}/07_packaging/v2/README.md"
+    ).exists()
+    assert not (
+        projects_dir / "imm-proj" / f"workflows/{wf_id}/07_packaging/v2/jsonl/dataset.jsonl"
+    ).exists()
+
+    # 5. Retry v2 succeeds cleanly
+    res_v2 = ExportService().export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="imm-proj",
+        workflow_id=wf_id,
+        dataset_name="ImmDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=records_v2,  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    assert res_v2.export_version == 2
+    assert (
+        storage.read_file("imm-proj", f"workflows/{wf_id}/07_packaging/v1/jsonl/dataset.jsonl")
+        == v1_jsonl
+    )
 
 
-def test_review_package_security_and_checksum_verification(tmp_path: Path) -> None:
-    """Verify ZIP contents, secret/DB exclusion, traversal protection, and checksum enforcement."""
+def test_review_package_completeness_and_zip_hardening(tmp_path: Path) -> None:
+    """Verify ZIP includes schema & mandatory reports, fails closed, and hardens extraction."""
     projects_dir = tmp_path / "projects"
     storage = StorageService(LocalStorage(projects_dir))
     storage.create_project_workspace("rev-proj")
     reg = SchemaRegistry(Settings().resolved_schemas_dir)
     schema = reg.load_schema("qa-pairs")
+    records = _sample_records()
 
+    # Missing mandatory reports must fail closed
     gen = ReviewPackageGenerator()
+    with pytest.raises(ReviewPackageError, match="Missing mandatory report"):
+        gen.generate(
+            storage=storage,
+            project_slug="rev-proj",
+            workflow_id="wf-missing",
+            dataset_name="RevDS",
+            schema=schema,
+            records=records,  # type: ignore[arg-type]
+            dataset_card_markdown="# RevDS\n",
+            export_manifest_payload={"commercial_ready": False},
+            workflow_metadata={"workflow_id": "wf-missing"},
+        )
+
+    # Seed mandatory reports and generate complete ZIP
+    _seed_mandatory_reports(
+        storage=storage,
+        project_slug="rev-proj",
+        workflow_id="wf-ok",
+        schema_reg=reg,
+        records=records,
+    )
     manifest = gen.generate(
         storage=storage,
         project_slug="rev-proj",
-        workflow_id="wf-rev",
+        workflow_id="wf-ok",
         dataset_name="RevDS",
         schema=schema,
-        records=_sample_records(),
+        records=records,  # type: ignore[arg-type]
         dataset_card_markdown="# RevDS\n",
         export_manifest_payload={"commercial_ready": False},
-        workflow_metadata={"workflow_id": "wf-rev", "openrouter_api_key": "should-be-stripped"},
+        workflow_metadata={"workflow_id": "wf-ok", "openrouter_api_key": "secret-val"},
     )
     zip_path = projects_dir / "rev-proj" / manifest.package_path
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
-        assert "dataset.jsonl" in names
-        assert "schema.json" in names
+        assert "CHATGPT_REVIEW_RESULT.schema.json" in names
+        assert "validation_report.json" in names
+        assert "deduplication_report.json" in names
+        assert "benchmark_report.json" in names
         assert "package_manifest.json" in names
-        assert "REVIEW_INSTRUCTIONS.md" in names
+        pkg_man = json.loads(zf.read("package_manifest.json"))
+        man_paths = {f["path"] for f in pkg_man["files"]}
+        assert "CHATGPT_REVIEW_RESULT.schema.json" in man_paths
         wf_meta = json.loads(zf.read("workflow_metadata.json"))
         assert "openrouter_api_key" not in wf_meta
-        assert not any(n.endswith((".db", ".sqlite", ".env")) for n in names)
 
-    # Traversal ZIP extraction blocked
+    # ZIP extraction hardening tests
+    extract_dest = tmp_path / "extract_dest"
+    # 1. Traversal
     evil_zip = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil_zip, "w") as zf:
         zf.writestr("../../evil.txt", b"pwned")
-    with pytest.raises(ReviewPackageError):
-        safe_extract_zip(evil_zip, tmp_path / "extract_dest")
+    with pytest.raises(ReviewPackageError, match="traversal|Unsafe"):
+        safe_extract_zip(evil_zip, extract_dest)
 
-    # Wrong checksum rejected
-    bad_payload = {
-        "workflow_id": "wf-rev",
-        "dataset_name": "RevDS",
+    # 2. Absolute path
+    abs_zip = tmp_path / "abs.zip"
+    with zipfile.ZipFile(abs_zip, "w") as zf:
+        zf.writestr("/etc/passwd", b"x")
+    with pytest.raises(ReviewPackageError, match="Unsafe ZIP member"):
+        safe_extract_zip(abs_zip, extract_dest)
+
+    # 3. Forbidden file (.env / .db)
+    sec_zip = tmp_path / "sec.zip"
+    with zipfile.ZipFile(sec_zip, "w") as zf:
+        zf.writestr(".env", b"KEY=1")
+    with pytest.raises(ReviewPackageError, match="Forbidden"):
+        safe_extract_zip(sec_zip, extract_dest)
+
+    # 4. Duplicate member paths
+    dup_zip = tmp_path / "dup.zip"
+    with zipfile.ZipFile(dup_zip, "w") as zf:
+        zf.writestr("a.txt", b"one")
+        zf.writestr("a.txt", b"two")
+    with pytest.raises(ReviewPackageError, match="Duplicate ZIP member"):
+        safe_extract_zip(dup_zip, extract_dest)
+
+    # 5. Symlink entry
+    sym_zip = tmp_path / "sym.zip"
+    with zipfile.ZipFile(sym_zip, "w") as zf:
+        zi = zipfile.ZipInfo("link.txt")
+        zi.create_system = 3  # Unix
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, b"/etc/passwd")
+    with pytest.raises(ReviewPackageError, match="Symlink"):
+        safe_extract_zip(sym_zip, extract_dest)
+
+    # 6. Size limit (ZIP bomb guard)
+    big_zip = tmp_path / "big.zip"
+    with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big.txt", b"A" * 2048)
+    with pytest.raises(ReviewPackageError, match="exceeds limit"):
+        safe_extract_zip(big_zip, extract_dest, max_member_bytes=512)
+
+
+def test_review_import_unverified_and_explicit_acceptance(tmp_path: Path) -> None:
+    """Fabricated approved JSON stays unverified until explicit operator acceptance."""
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("acc-proj")
+    reg = SchemaRegistry(Settings().resolved_schemas_dir)
+    schema = reg.load_schema("qa-pairs")
+    records = _sample_records()
+    wf_id = "wf-acc"
+    _seed_mandatory_reports(
+        storage=storage,
+        project_slug="acc-proj",
+        workflow_id=wf_id,
+        schema_reg=reg,
+        records=records,
+    )
+    gen = ReviewPackageGenerator()
+    manifest = gen.generate(
+        storage=storage,
+        project_slug="acc-proj",
+        workflow_id=wf_id,
+        dataset_name="AccDS",
+        schema=schema,
+        records=records,  # type: ignore[arg-type]
+        dataset_card_markdown="# AccDS\n",
+        export_manifest_payload={"commercial_ready": False},
+        workflow_metadata={"workflow_id": wf_id},
+    )
+
+    payload = {
+        "workflow_id": wf_id,
+        "dataset_name": "AccDS",
         "review_status": "approved",
         "findings": [],
         "severity": "info",
@@ -214,53 +457,82 @@ def test_review_package_security_and_checksum_verification(tmp_path: Path) -> No
         "recommended_actions": [],
         "reviewer_type": "chatgpt_independent",
         "reviewed_at": "2026-12-02T12:00:00Z",
-        "review_package_checksum": "0" * 64,
+        "review_package_checksum": manifest.package_sha256,
         "review_performed": True,
     }
+
+    # Wrong checksum & wrong workflow rejected
+    bad_chk = dict(payload, review_package_checksum="0" * 64)
     with pytest.raises(ReviewPackageError, match="checksum mismatch"):
         gen.validate_and_import_result(
-            storage=storage,
-            project_slug="rev-proj",
-            workflow_id="wf-rev",
-            payload=bad_payload,
+            storage=storage, project_slug="acc-proj", workflow_id=wf_id, payload=bad_chk
         )
-
-    # review_performed=False rejected
-    unperformed = dict(bad_payload)
-    unperformed["review_package_checksum"] = manifest.package_sha256
-    unperformed["review_performed"] = False
-    with pytest.raises(ReviewPackageError, match="review_performed=true"):
+    with pytest.raises(ReviewPackageError, match="does not match"):
         gen.validate_and_import_result(
-            storage=storage,
-            project_slug="rev-proj",
-            workflow_id="wf-rev",
-            payload=unperformed,
+            storage=storage, project_slug="acc-proj", workflow_id="other-wf", payload=payload
         )
 
-    # Valid import succeeds and preserves history
-    good_payload = dict(bad_payload)
-    good_payload["review_package_checksum"] = manifest.package_sha256
-    imported = gen.validate_and_import_result(
+    # Import succeeds as UNVERIFIED (not accepted / not approved)
+    env1 = gen.validate_and_import_result(
+        storage=storage, project_slug="acc-proj", workflow_id=wf_id, payload=payload
+    )
+    assert env1.review_state == "review_result_imported_unverified"
+    assert env1.verified_by_operator is False
+    assert env1.accepted is False
+    assert env1.commercial_ready is False
+
+    # Missing confirm_operator_reviewed=True rejected
+    with pytest.raises(ReviewPackageError, match="confirm_operator_reviewed=true"):
+        gen.accept_review_result(
+            storage=storage,
+            project_slug="acc-proj",
+            workflow_id=wf_id,
+            request=ReviewAcceptanceRequest(
+                review_result_id=env1.review_result_id,
+                review_package_checksum=manifest.package_sha256,
+                operator_id="alice@org",
+                confirm_operator_reviewed=False,
+            ),
+        )
+
+    # Explicit operator acceptance succeeds & preserves history across multiple imports
+    acc = gen.accept_review_result(
         storage=storage,
-        project_slug="rev-proj",
-        workflow_id="wf-rev",
-        payload=good_payload,
+        project_slug="acc-proj",
+        workflow_id=wf_id,
+        request=ReviewAcceptanceRequest(
+            review_result_id=env1.review_result_id,
+            review_package_checksum=manifest.package_sha256,
+            operator_id="alice@org",
+            confirm_operator_reviewed=True,
+        ),
     )
-    assert imported.review_status == "approved"
-    history = json.loads(
-        storage.read_file("rev-proj", ReviewPackageGenerator.HISTORY_PATH).decode("utf-8")
+    assert acc.operator_id == "alice@org"
+    assert acc.commercial_ready is False
+    assert acc.release_ready is False
+
+    # Second import preserves earlier import & acceptance history
+    gen.validate_and_import_result(
+        storage=storage,
+        project_slug="acc-proj",
+        workflow_id=wf_id,
+        payload=dict(payload, review_status="needs_revision"),
     )
-    assert len(history) == 1
-    assert history[0]["commercial_ready"] is False
+    hist = json.loads(
+        storage.read_file(
+            "acc-proj", gen.scoped_path(wf_id, gen.HISTORY_NAME)
+        ).decode("utf-8")
+    )
+    assert [h["event_type"] for h in hist] == ["imported", "accepted", "imported"]
 
 
 @pytest.mark.asyncio
-async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
-    """Full local E2E test: create project/spec, run workflow, verify files, DB rows, and APIs."""
-    db_url = f"sqlite:///{tmp_path / 'e2e.db'}"
+async def test_two_workflow_isolation_download_integrity_and_e2e_apis(tmp_path: Path) -> None:
+    """Two workflows in one project stay isolated; modified artifacts fail download integrity."""
+    db_url = f"sqlite:///{tmp_path / 'e2e_iso.db'}"
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_path = tmp_path / "e2e_ckpt.sqlite"
+    ckpt_path = tmp_path / "e2e_iso_ckpt.sqlite"
 
     engine = create_db_engine(db_url)
     Base.metadata.create_all(engine)
@@ -275,6 +547,8 @@ async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
         default_local_model="llama3.1:8b",
     )
 
+    batch_toggle = {"dataset": "A"}
+
     def _transport() -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8"))
@@ -287,11 +561,7 @@ async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
                         "recommended_schema_id": "qa-pairs",
                         "recommended_template_id": "qa-pairs",
                         "stages": [
-                            {
-                                "name": "synthesizer",
-                                "objective": "generate",
-                                "expected_output": "qa",
-                            }
+                            {"name": "synthesizer", "objective": "gen", "expected_output": "qa"}
                         ],
                     }
                 )
@@ -320,39 +590,44 @@ async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
                         "coverage_gaps": [],
                     }
                 )
-            else:
-                # Deterministic fixture: valid records, exact dup, normalized dup, multi-category
+            elif batch_toggle["dataset"] == "A":
                 content = json.dumps(
                     {
                         "records": [
                             {
-                                "record_id": "qa-1",
-                                "question": "What is ADB?",
-                                "answer": "Autonomous Dataset Builder.",
-                                "category": "architecture",
+                                "record_id": "a-1",
+                                "question": "Dataset A question one?",
+                                "answer": "Dataset A answer one.",
+                                "category": "alpha",
                                 "origin": "synthetic",
                             },
                             {
-                                "record_id": "qa-2",
-                                "question": "What is ADB?",
-                                "answer": "Autonomous Dataset Builder.",
-                                "category": "architecture",
+                                "record_id": "a-2",
+                                "question": "Dataset A question one?",
+                                "answer": "Dataset A answer one.",
+                                "category": "alpha",
+                                "origin": "synthetic",
+                            },
+                        ]
+                    }
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "records": [
+                            {
+                                "record_id": "b-1",
+                                "question": "Dataset B distinct question?",
+                                "answer": "Dataset B distinct answer.",
+                                "category": "beta",
                                 "origin": "synthetic",
                             },
                             {
-                                "record_id": "qa-3",
-                                "question": "What   is  ADB?",
-                                "answer": "Autonomous Dataset Builder.",
-                                "category": "architecture",
+                                "record_id": "b-2",
+                                "question": "Dataset B second question?",
+                                "answer": "Dataset B second answer.",
+                                "category": "beta",
                                 "origin": "synthetic",
-                            },
-                            {
-                                "record_id": "qa-4",
-                                "question": "What format is Parquet?",
-                                "answer": "Columnar binary format.",
-                                "category": "storage",
-                                "origin": "sourced",
-                                "source_id": "local-notes",
                             },
                         ]
                     }
@@ -366,10 +641,7 @@ async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
             default_model="llama3.1:8b",
             client=httpx.AsyncClient(transport=_transport()),
         )
-        return ModelRouter(
-            settings=settings,
-            providers={ollama.provider_name: ollama},
-        )
+        return ModelRouter(settings=settings, providers={ollama.provider_name: ollama})
 
     worker = WorkflowWorker(
         session_factory=session_factory,
@@ -378,105 +650,172 @@ async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
         checkpoint_db_path=ckpt_path,
     )
     app = create_app(worker=worker)
+    storage_svc = StorageService(LocalStorage(projects_dir))
 
     def _override_db():
         with session_factory() as db:
             yield db
 
-    storage_svc = StorageService(LocalStorage(projects_dir))
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_storage_service] = lambda: storage_svc
     app.dependency_overrides[get_workflow_worker] = lambda: worker
-
-    def _override_wf_service():
-        with session_factory() as db:
-            yield WorkflowService(db=db, worker=worker)
-
-    def _override_art_service():
-        with session_factory() as db:
-            yield ArtifactService(db=db, storage=storage_svc)
-
-    app.dependency_overrides[get_workflow_service] = _override_wf_service
-    app.dependency_overrides[get_artifact_service] = _override_art_service
+    app.dependency_overrides[get_workflow_service] = lambda: WorkflowService(
+        db=next(_override_db()), worker=worker
+    )
+    app.dependency_overrides[get_artifact_service] = lambda: ArtifactService(
+        db=next(_override_db()), storage=storage_svc
+    )
 
     with TestClient(app) as client:
-        proj_resp = client.post(
-            "/api/v1/projects",
-            json={"name": "E2E Phase3", "category": "qa"},
-        )
-        assert proj_resp.status_code == 201
-        project = proj_resp.json()
-
-        spec_resp = client.post(
-            f"/api/v1/projects/{project['id']}/specifications",
+        proj = client.post("/api/v1/projects", json={"name": "IsoProj", "category": "qa"}).json()
+        spec_a = client.post(
+            f"/api/v1/projects/{proj['id']}/specifications",
             json={
-                "dataset_name": "E2E QA Dataset",
+                "dataset_name": "Dataset A",
                 "dataset_type": "qa-pairs",
-                "description": "End to end Phase 3 verification",
-                "target_size": 4,
+                "description": "Workflow A spec",
+                "target_size": 2,
             },
-        )
-        assert spec_resp.status_code == 201
-        spec = spec_resp.json()
+        ).json()
+        spec_b = client.post(
+            f"/api/v1/projects/{proj['id']}/specifications",
+            json={
+                "dataset_name": "Dataset B",
+                "dataset_type": "qa-pairs",
+                "description": "Workflow B spec",
+                "target_size": 2,
+            },
+        ).json()
 
-        wf_resp = client.post(
-            f"/api/v1/projects/{project['id']}/workflows",
-            json={"specification_id": spec["id"]},
-        )
-        assert wf_resp.status_code == 202
-        wf_id = wf_resp.json()["id"]
-
-        # Wait for the background worker started by TestClient lifespan to finish
-        import asyncio
-
-        wf_detail: dict[str, object] = {}
+        # Run Workflow A
+        batch_toggle["dataset"] = "A"
+        wf_a = client.post(
+            f"/api/v1/projects/{proj['id']}/workflows",
+            json={"specification_id": spec_a["id"]},
+        ).json()["id"]
         for _ in range(100):
-            wf_detail = client.get(f"/api/v1/workflows/{wf_id}").json()
-            if wf_detail["status"] not in ("pending", "running"):
+            d = client.get(f"/api/v1/workflows/{wf_a}").json()
+            if d["status"] not in ("pending", "running"):
                 break
             await asyncio.sleep(0.05)
-        assert wf_detail["status"] in ("completed", "completed_with_warnings"), wf_detail
+        assert d["status"] in ("completed", "completed_with_warnings")
 
-        # Check API endpoints
-        q_resp = client.get(f"/api/v1/workflows/{wf_id}/quality")
-        assert q_resp.status_code == 200
-        q_data = q_resp.json()
-        assert q_data["validation_report"]["passed"] is True
-        assert q_data["deduplication_report"]["metrics"]["rejected_duplicate_count"] == 2
-        assert q_data["deduplication_report"]["metrics"]["accepted_record_count"] == 2
-
-        b_resp = client.get(f"/api/v1/workflows/{wf_id}/benchmark")
-        assert b_resp.status_code == 200
-        assert b_resp.json()["benchmark_report"]["profile"]["total_records"] == 2
-
-        e_resp = client.get(f"/api/v1/workflows/{wf_id}/exports")
-        assert e_resp.status_code == 200
-        e_data = e_resp.json()
-        assert e_data["export_manifest"]["commercial_ready"] is False
-        assert e_data["review_package_exists"] is True
-        assert e_data["review_state"] == "review_pending"
-
-        arts_resp = client.get(f"/api/v1/projects/{project['id']}/artifacts")
-        assert arts_resp.status_code == 200
-        arts = arts_resp.json()
-        assert len(arts) >= 10
-        assert all(not a["relative_path"].startswith("/") for a in arts)
-
-        # Download JSONL artifact & verify SHA-256 header
-        jsonl_art = next(
-            a for a in arts if a["relative_path"] == "07_packaging/jsonl/dataset.jsonl"
+        a_val_before = storage_svc.read_file(
+            proj["slug"], f"workflows/{wf_a}/04_quality/validation_report.json"
         )
-        dl_resp = client.get(f"/api/v1/artifacts/{jsonl_art['id']}/download")
-        assert dl_resp.status_code == 200
-        assert hashlib.sha256(dl_resp.content).hexdigest() == jsonl_art["sha256_checksum"]
-        assert len(dl_resp.text.splitlines()) == 2
+        a_jsonl_before = storage_svc.read_file(
+            proj["slug"], f"workflows/{wf_a}/07_packaging/v1/jsonl/dataset.jsonl"
+        )
 
-        # Forbidden .db download blocked with 403
+        # Run Workflow B under the SAME project
+        batch_toggle["dataset"] = "B"
+        wf_b = client.post(
+            f"/api/v1/projects/{proj['id']}/workflows",
+            json={"specification_id": spec_b["id"]},
+        ).json()["id"]
+        for _ in range(100):
+            d_b = client.get(f"/api/v1/workflows/{wf_b}").json()
+            if d_b["status"] not in ("pending", "running"):
+                break
+            await asyncio.sleep(0.05)
+        assert d_b["status"] in ("completed", "completed_with_warnings")
+
+        # Workflow A files are byte-for-byte unchanged
+        assert (
+            storage_svc.read_file(
+                proj["slug"], f"workflows/{wf_a}/04_quality/validation_report.json"
+            )
+            == a_val_before
+        )
+        assert (
+            storage_svc.read_file(
+                proj["slug"], f"workflows/{wf_a}/07_packaging/v1/jsonl/dataset.jsonl"
+            )
+            == a_jsonl_before
+        )
+
+        # Workflow APIs return only their own reports & artifacts
+        q_a = client.get(f"/api/v1/workflows/{wf_a}/quality").json()
+        q_b = client.get(f"/api/v1/workflows/{wf_b}/quality").json()
+        assert q_a["validation_report"]["dataset_name"] == "Dataset A"
+        assert q_b["validation_report"]["dataset_name"] == "Dataset B"
+        assert q_a["deduplication_report"]["metrics"]["accepted_record_count"] == 1
+        assert q_b["deduplication_report"]["metrics"]["accepted_record_count"] == 2
+
+        # Project artifact explorer lists both workflows' artifacts distinctly
+        all_arts = client.get(f"/api/v1/projects/{proj['id']}/artifacts").json()
+        wf_ids_in_arts = {a["workflow_run_id"] for a in all_arts}
+        assert wf_ids_in_arts == {wf_a, wf_b}
+
+        # Parquet verification for Workflow B
+        pq_b = (
+            projects_dir
+            / proj["slug"]
+            / f"workflows/{wf_b}/07_packaging/v1/parquet/dataset.parquet"
+        )
+        assert pq.read_table(str(pq_b)).num_rows == 2
+
+        # Review import -> unverified, then explicit acceptance -> review_accepted
+        exp_a = client.get(f"/api/v1/workflows/{wf_a}/exports").json()
+        assert exp_a["review_state"] == "review_pending"
+        imp_resp = client.post(
+            f"/api/v1/workflows/{wf_a}/review-result",
+            json={
+                "workflow_id": wf_a,
+                "dataset_name": "Dataset A",
+                "review_status": "approved",
+                "findings": [],
+                "severity": "info",
+                "affected_record_ids": [],
+                "recommended_actions": [],
+                "reviewer_type": "chatgpt_independent",
+                "reviewed_at": "2026-12-02T12:00:00Z",
+                "review_package_checksum": exp_a["review_package_checksum"],
+                "review_performed": True,
+            },
+        )
+        assert imp_resp.status_code == 200
+        assert imp_resp.json()["review_state"] == "review_result_imported_unverified"
+        assert client.get(f"/api/v1/workflows/{wf_a}/exports").json()["review_state"] == (
+            "review_result_imported_unverified"
+        )
+
+        acc_resp = client.post(
+            f"/api/v1/workflows/{wf_a}/review-accept",
+            json={
+                "review_result_id": imp_resp.json()["review_result_id"],
+                "review_package_checksum": exp_a["review_package_checksum"],
+                "operator_id": "qa-lead@org",
+                "confirm_operator_reviewed": True,
+            },
+        )
+        assert acc_resp.status_code == 200
+        assert client.get(f"/api/v1/workflows/{wf_a}/exports").json()["review_state"] == (
+            "review_accepted"
+        )
+
+        # Artifact download integrity: normal succeeds, modified file fails with 409
+        a_jsonl_art = next(
+            a
+            for a in all_arts
+            if a["workflow_run_id"] == wf_a
+            and a["relative_path"] == f"workflows/{wf_a}/07_packaging/v1/jsonl/dataset.jsonl"
+        )
+        ok_dl = client.get(f"/api/v1/artifacts/{a_jsonl_art['id']}/download")
+        assert ok_dl.status_code == 200
+        assert hashlib.sha256(ok_dl.content).hexdigest() == a_jsonl_art["sha256_checksum"]
+
+        tampered_path = projects_dir / proj["slug"] / a_jsonl_art["relative_path"]
+        tampered_path.write_text('{"tampered": true}\n', encoding="utf-8")
+        bad_dl = client.get(f"/api/v1/artifacts/{a_jsonl_art['id']}/download")
+        assert bad_dl.status_code == 409
+
+        # Forbidden .db artifact download blocked with 403
         with session_factory() as db:
             bad_art = DatasetArtifact(
-                project_id=uuid.UUID(project["id"]),
-                workflow_run_id=uuid.UUID(wf_id),
+                project_id=uuid.UUID(proj["id"]),
+                workflow_run_id=uuid.UUID(wf_a),
                 artifact_type=ArtifactType.RELEASE,
                 artifact_format="sqlite",
                 relative_path="adb.db",
@@ -489,52 +828,3 @@ async def test_end_to_end_pipeline_artifacts_and_apis(tmp_path: Path) -> None:
             db.commit()
             bad_art_id = str(bad_art.id)
         assert client.get(f"/api/v1/artifacts/{bad_art_id}/download").status_code == 403
-
-        # Import ChatGPT review result (422 on bad checksum, 200 on valid)
-        bad_rev = client.post(
-            f"/api/v1/workflows/{wf_id}/review-result",
-            json={
-                "workflow_id": wf_id,
-                "dataset_name": "E2E QA Dataset",
-                "review_status": "approved",
-                "findings": [],
-                "severity": "info",
-                "affected_record_ids": [],
-                "recommended_actions": [],
-                "reviewer_type": "chatgpt_independent",
-                "reviewed_at": "2026-12-02T12:00:00Z",
-                "review_package_checksum": "f" * 64,
-                "review_performed": True,
-            },
-        )
-        assert bad_rev.status_code == 422
-
-        good_rev = client.post(
-            f"/api/v1/workflows/{wf_id}/review-result",
-            json={
-                "workflow_id": wf_id,
-                "dataset_name": "E2E QA Dataset",
-                "review_status": "approved",
-                "findings": [],
-                "severity": "info",
-                "affected_record_ids": [],
-                "recommended_actions": [],
-                "reviewer_type": "chatgpt_independent",
-                "reviewed_at": "2026-12-02T12:00:00Z",
-                "review_package_checksum": e_data["review_package_checksum"],
-                "review_performed": True,
-            },
-        )
-        assert good_rev.status_code == 200
-        assert client.get(f"/api/v1/workflows/{wf_id}/exports").json()["review_state"] == (
-            "review_approved"
-        )
-
-        # Verify actual Parquet file on disk
-        pq_file = projects_dir / project["slug"] / "07_packaging/parquet/dataset.parquet"
-        assert pq.read_table(str(pq_file)).num_rows == 2
-
-        # Verify Review ZIP on disk
-        zip_file = projects_dir / project["slug"] / "08_chatgpt_review/chatgpt_review_package.zip"
-        with zipfile.ZipFile(io.BytesIO(zip_file.read_bytes()), "r") as zf:
-            assert len(zf.read("dataset.jsonl").decode("utf-8").splitlines()) == 2

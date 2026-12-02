@@ -25,6 +25,7 @@ from app.agents.validator.agent import ValidatorAgent, ValidatorInput
 from app.benchmarking import SplitConfig
 from app.core.config import get_settings
 from app.exporting import ExportFormat
+from app.storage import workflow_artifact_prefix
 from app.validators import DeduplicationConfig
 from app.workflows.state import WorkflowGraphState
 
@@ -253,9 +254,10 @@ def build_dataset_workflow_graph(
         if context.storage_service is not None:
             import json
 
+            prefix = workflow_artifact_prefix(state.get("workflow_run_id"))
             context.storage_service.save_file(
                 state["project_slug"],
-                f"03_generation/batches/{res.output.batch_id}.json",
+                f"{prefix}03_generation/batches/{res.output.batch_id}.json",
                 json.dumps(res.output.records, indent=2),
                 overwrite=True,
             )

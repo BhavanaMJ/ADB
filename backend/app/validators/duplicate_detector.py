@@ -7,7 +7,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 
-from app.storage import StorageService
+from app.storage import StorageService, workflow_artifact_prefix
 from app.validators.models import (
     DeduplicationAuditEntry,
     DeduplicationConfig,
@@ -312,9 +312,10 @@ class DuplicateDetector:
         if rejected_lines:
             rejected_lines += "\n"
 
-        rejected_rel = "03_generation/rejected/duplicate_records.jsonl"
-        report_rel = "04_quality/deduplication_report.json"
-        audit_rel = "06_audit/deduplication_audit.json"
+        prefix = workflow_artifact_prefix(report.workflow_id)
+        rejected_rel = f"{prefix}03_generation/rejected/duplicate_records.jsonl"
+        report_rel = f"{prefix}04_quality/deduplication_report.json"
+        audit_rel = f"{prefix}06_audit/deduplication_audit.json"
 
         storage.save_file(project_slug, rejected_rel, rejected_lines, overwrite=True)
 
@@ -344,3 +345,4 @@ class DuplicateDetector:
             "deduplication_report": report_rel,
             "deduplication_audit": audit_rel,
         }
+

@@ -135,3 +135,4 @@ export function QualityDashboardPanel({
     </section>
   );
 }
+

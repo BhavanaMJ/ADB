@@ -376,6 +376,38 @@ export interface ChatGPTReviewResult {
   review_performed: boolean;
 }
 
+export interface ImportedReviewEnvelope {
+  review_result_id: string;
+  imported_at: string;
+  verified_by_operator: boolean;
+  accepted: boolean;
+  review_state:
+    | "review_result_imported_unverified"
+    | "review_needs_revision"
+    | "review_blocked";
+  commercial_ready: boolean;
+  release_ready: boolean;
+  result: ChatGPTReviewResult;
+}
+
+export interface ReviewAcceptanceRequest {
+  review_result_id: string;
+  review_package_checksum: string;
+  operator_id: string;
+  confirm_operator_reviewed: boolean;
+}
+
+export interface ReviewAcceptanceRecord {
+  acceptance_id: string;
+  review_result_id: string;
+  review_package_checksum: string;
+  operator_id: string;
+  accepted_at: string;
+  confirm_operator_reviewed: boolean;
+  commercial_ready: boolean;
+  release_ready: boolean;
+}
+
 export interface WorkflowExportsResponse {
   workflow_run_id: string;
   project_id: string;
@@ -384,11 +416,8 @@ export interface WorkflowExportsResponse {
   review_package_exists: boolean;
   review_package_checksum: string | null;
   review_state: string;
-  latest_review_result: ChatGPTReviewResult | null;
-  review_history: Array<{
-    imported_at: string;
-    commercial_ready: boolean;
-    result: ChatGPTReviewResult;
-  }>;
+  latest_review_result: ImportedReviewEnvelope | null;
+  latest_acceptance: ReviewAcceptanceRecord | null;
+  review_history: Array<Record<string, unknown>>;
   artifacts: DatasetArtifact[];
 }

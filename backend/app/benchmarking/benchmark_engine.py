@@ -9,7 +9,7 @@ from app.benchmarking.models import BenchmarkReport, SplitConfig, SplitResult
 from app.benchmarking.profiler import DatasetProfiler
 from app.benchmarking.split_generator import LeakageDetector, SplitGenerator
 from app.registries import DatasetSchemaDefinition
-from app.storage import StorageService
+from app.storage import StorageService, workflow_artifact_prefix
 
 
 class BenchmarkEngine:
@@ -153,9 +153,10 @@ class BenchmarkEngine:
         report: BenchmarkReport,
     ) -> dict[str, str]:
         """Persist profile JSON, benchmark JSON, and benchmark Markdown idempotently."""
-        profile_rel = "05_benchmark/dataset_profile.json"
-        report_rel = "05_benchmark/benchmark_report.json"
-        md_rel = "05_benchmark/benchmark_report.md"
+        prefix = workflow_artifact_prefix(report.workflow_id)
+        profile_rel = f"{prefix}05_benchmark/dataset_profile.json"
+        report_rel = f"{prefix}05_benchmark/benchmark_report.json"
+        md_rel = f"{prefix}05_benchmark/benchmark_report.md"
 
         storage.save_file(
             project_slug,
@@ -180,3 +181,4 @@ class BenchmarkEngine:
             "benchmark_json": report_rel,
             "benchmark_markdown": md_rel,
         }
+

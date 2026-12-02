@@ -101,3 +101,4 @@ class BenchmarkReport(BaseModel):
     split_summary: dict[str, Any] = Field(default_factory=dict)
     leakage_findings: list[LeakageFinding] = Field(default_factory=list)
     leakage_limitations: list[str] = Field(default_factory=list)
+

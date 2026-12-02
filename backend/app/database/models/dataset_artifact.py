@@ -60,3 +60,4 @@ class DatasetArtifact(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     record_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     summary_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+

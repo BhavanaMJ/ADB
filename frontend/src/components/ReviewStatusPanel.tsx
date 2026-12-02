@@ -1,5 +1,9 @@
 import { useState } from "react";
-import type { ChatGPTReviewResult, WorkflowExportsResponse } from "../types/api";
+import type {
+  ChatGPTReviewResult,
+  ReviewAcceptanceRequest,
+  WorkflowExportsResponse,
+} from "../types/api";
 
 interface ReviewStatusPanelProps {
   exportsData: WorkflowExportsResponse | null;
@@ -8,27 +12,40 @@ interface ReviewStatusPanelProps {
     workflowRunId: string,
     payload: ChatGPTReviewResult
   ) => Promise<void>;
+  onAcceptReviewResult: (
+    workflowRunId: string,
+    payload: ReviewAcceptanceRequest
+  ) => Promise<void>;
 }
 
 const STATE_LABELS: Record<string, string> = {
   not_generated: "Review Package Not Generated",
   review_pending: "Review Pending (Independent QA Not Yet Imported)",
-  review_approved: "Independent Review Imported: Approved",
-  review_needs_revision: "Independent Review Imported: Needs Revision",
-  review_blocked: "Independent Review Imported: Blocked",
+  review_result_imported_unverified:
+    "Review Result Imported (Unverified — Operator Acceptance Required)",
+  review_accepted: "Review Accepted by Operator (commercial_ready=false)",
+  review_needs_revision: "Independent Review: Needs Revision",
+  review_blocked: "Independent Review: Blocked",
 };
 
 export function ReviewStatusPanel({
   exportsData,
   workflowRunId,
   onImportReviewResult,
+  onAcceptReviewResult,
 }: ReviewStatusPanelProps) {
   const [rawJson, setRawJson] = useState("");
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
+  const [operatorId, setOperatorId] = useState("");
+  const [confirmReviewed, setConfirmReviewed] = useState(false);
+  const [accepting, setAccepting] = useState(false);
+  const [acceptError, setAcceptError] = useState<string | null>(null);
+
   const reviewState = exportsData?.review_state ?? "not_generated";
   const latest = exportsData?.latest_review_result ?? null;
+  const acceptance = exportsData?.latest_acceptance ?? null;
 
   async function handleImport(e: React.FormEvent) {
     e.preventDefault();
@@ -48,6 +65,30 @@ export function ReviewStatusPanel({
     }
   }
 
+  async function handleAccept(e: React.FormEvent) {
+    e.preventDefault();
+    if (!workflowRunId || !latest || !operatorId.trim() || !confirmReviewed) {
+      return;
+    }
+    setAcceptError(null);
+    setAccepting(true);
+    try {
+      await onAcceptReviewResult(workflowRunId, {
+        review_result_id: latest.review_result_id,
+        review_package_checksum: latest.result.review_package_checksum,
+        operator_id: operatorId.trim(),
+        confirm_operator_reviewed: confirmReviewed,
+      });
+      setConfirmReviewed(false);
+    } catch (err: unknown) {
+      setAcceptError(
+        err instanceof Error ? err.message : "Failed to accept review result"
+      );
+    } finally {
+      setAccepting(false);
+    }
+  }
+
   return (
     <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -56,8 +97,8 @@ export function ReviewStatusPanel({
             Independent ChatGPT QA Review
           </h3>
           <p className="mt-0.5 text-[11px] text-slate-400">
-            Separate from automated validation; generating a review package does
-            not approve the dataset.
+            Separate from automated validation; importing an external result is
+            unverified until explicitly accepted by an operator.
           </p>
         </div>
         <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-200">
@@ -74,16 +115,58 @@ export function ReviewStatusPanel({
       {latest && (
         <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs space-y-1">
           <p className="text-slate-200">
-            <span className="font-semibold">Status:</span>{" "}
-            {latest.review_status} ·{" "}
+            <span className="font-semibold">Submitted Status:</span>{" "}
+            {latest.result.review_status} ·{" "}
             <span className="font-semibold">Reviewer:</span>{" "}
-            {latest.reviewer_type}
+            {latest.result.reviewer_type} ·{" "}
+            <span className="font-semibold">Operator Verified:</span>{" "}
+            {acceptance ? "Yes" : "No (Unverified)"}
           </p>
           <p className="text-slate-400">
-            Reviewed At: {latest.reviewed_at} · Findings:{" "}
-            {latest.findings.length}
+            Review ID: <span className="font-mono">{latest.review_result_id}</span>{" "}
+            · Findings: {latest.result.findings.length}
           </p>
+          {acceptance && (
+            <p className="text-emerald-300">
+              Accepted by <span className="font-mono">{acceptance.operator_id}</span>{" "}
+              at {acceptance.accepted_at}
+            </p>
+          )}
         </div>
+      )}
+
+      {latest && !acceptance && workflowRunId && (
+        <form
+          onSubmit={(e) => void handleAccept(e)}
+          className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 space-y-2 text-xs"
+        >
+          <p className="font-medium text-amber-200">
+            Explicit Operator Acceptance Required
+          </p>
+          <input
+            type="text"
+            value={operatorId}
+            onChange={(e) => setOperatorId(e.target.value)}
+            placeholder="Operator ID (e.g. alice@org)"
+            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+          />
+          <label className="flex items-center gap-2 text-slate-300">
+            <input
+              type="checkbox"
+              checked={confirmReviewed}
+              onChange={(e) => setConfirmReviewed(e.target.checked)}
+            />
+            I confirm I reviewed the submitted findings and accept this result.
+          </label>
+          {acceptError && <p className="text-rose-300">{acceptError}</p>}
+          <button
+            type="submit"
+            disabled={accepting || !operatorId.trim() || !confirmReviewed}
+            className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+          >
+            {accepting ? "Accepting..." : "Accept Review Result"}
+          </button>
+        </form>
       )}
 
       {exportsData?.review_package_exists && workflowRunId && (

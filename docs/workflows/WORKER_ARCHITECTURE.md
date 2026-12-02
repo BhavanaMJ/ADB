@@ -28,4 +28,5 @@
 ## 4. Limitations
 
 - `WorkflowWorker` uses SQLite-backed polling and `AsyncSqliteSaver` (`projects/adb_checkpoints.sqlite`) in a separate SQLite file from `projects/adb.db`; checkpoint writes and `workflow_runs` updates are fenced by ownership checks rather than a single cross-database 2PC transaction.
+- On owned workflow completion, `WorkflowWorker` invokes `ArtifactService.sync_workflow_artifacts()` to idempotently register workflow-scoped artifacts under `workflows/{workflow_id}/` in `dataset_artifacts` without altering other workflows' artifacts.
 - Horizontal multi-host scaling in later cloud phases will replace SQLite polling with a distributed queue and PostgreSQL checkpointer.

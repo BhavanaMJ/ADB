@@ -131,3 +131,4 @@ class DeduplicationReport(BaseModel):
     audit_entries: list[DeduplicationAuditEntry] = Field(default_factory=list)
     accepted_records: list[dict[str, Any]] = Field(default_factory=list)
     engine_version: str = "3.0.0"
+

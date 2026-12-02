@@ -13,6 +13,7 @@
 ## Quarantining & Accounting
 
 - Keeps one canonical record per duplicate group in `accepted_records`.
-- Moves exact and normalized duplicates to `03_generation/rejected/duplicate_records.jsonl` with canonical ID, method, matching fields, and reason.
-- Persists `04_quality/deduplication_report.json` and `06_audit/deduplication_audit.json` idempotently.
+- Moves exact and normalized duplicates to `workflows/{workflow_id}/03_generation/rejected/duplicate_records.jsonl` with canonical ID, method, matching fields, and reason.
+- Persists `workflows/{workflow_id}/04_quality/deduplication_report.json` and `workflows/{workflow_id}/06_audit/deduplication_audit.json` idempotently.
 - Reconciles `input_record_count == accepted_record_count + rejected_duplicate_count`.
+

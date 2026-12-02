@@ -25,6 +25,7 @@ import type {
   ProjectStatus,
   ProjectStorage,
   ProviderHealth,
+  ReviewAcceptanceRequest,
   SystemHealth,
   WorkflowBenchmarkResponse,
   WorkflowExportsResponse,
@@ -263,6 +264,14 @@ export function App() {
     await handleRefreshWorkflow(workflowRunId);
   }
 
+  async function handleAcceptReviewResult(
+    workflowRunId: string,
+    payload: ReviewAcceptanceRequest
+  ) {
+    await apiClient.acceptReviewResult(workflowRunId, payload);
+    await handleRefreshWorkflow(workflowRunId);
+  }
+
   async function handleCancelWorkflow(workflowRunId: string) {
     await apiClient.cancelWorkflow(workflowRunId);
     await handleRefreshWorkflow(workflowRunId);
@@ -369,6 +378,7 @@ export function App() {
                   exportsData={workflowExports}
                   workflowRunId={activeWorkflowDetail?.id ?? null}
                   onImportReviewResult={handleImportReviewResult}
+                  onAcceptReviewResult={handleAcceptReviewResult}
                 />
                 <ArtifactExplorerPanel
                   artifacts={artifacts}

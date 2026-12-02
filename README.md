@@ -2,7 +2,7 @@
 
 **ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
 
-> **Current Status:** Phase 3 — Validation, Deduplication, Benchmarking, Dataset Cards & Export Engine.
+> **Current Status:** Phase 3 — Workflow-Scoped Validation, Deduplication, Benchmarking, Immutable Exports & Verified Review Lifecycle.
 
 ## Architecture Overview
 

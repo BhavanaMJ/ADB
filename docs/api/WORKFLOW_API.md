@@ -18,8 +18,9 @@ Base URL: `http://127.0.0.1:8000/api/v1`
 ## Artifacts, Quality, Benchmark, Exports & Review (Phase 3)
 - `GET /projects/{project_id}/artifacts` — List all tracked `DatasetArtifact` records for a project.
 - `GET /artifacts/{artifact_id}` — Retrieve metadata for a single artifact.
-- `GET /artifacts/{artifact_id}/download` — Safely download an artifact (`403` for restricted `.db`/`.sqlite`/`.env`/secret paths).
-- `GET /workflows/{workflow_run_id}/quality` — Retrieve `validation_report.json` and `deduplication_report.json`.
-- `GET /workflows/{workflow_run_id}/benchmark` — Retrieve `benchmark_report.json` and `dataset_profile.json`.
-- `GET /workflows/{workflow_run_id}/exports` — Retrieve `export_manifest.json`, review status, review history, and workflow artifacts.
-- `POST /workflows/{workflow_run_id}/review-result` — Validate (`review_performed=true` + exact ZIP SHA-256) and import `CHATGPT_REVIEW_RESULT.json` (`409` if workflow not completed; `422` on invalid payload or checksum mismatch).
+- `GET /artifacts/{artifact_id}/download` — Safely download an artifact after verifying SHA-256 integrity (`403` for restricted `.db`/`.sqlite`/`.env`/secret paths; `409` on SHA-256 integrity mismatch).
+- `GET /workflows/{workflow_run_id}/quality` — Retrieve workflow-scoped `validation_report.json` and `deduplication_report.json`.
+- `GET /workflows/{workflow_run_id}/benchmark` — Retrieve workflow-scoped `benchmark_report.json` and `dataset_profile.json`.
+- `GET /workflows/{workflow_run_id}/exports` — Retrieve workflow-scoped `export_manifest.json`, review status, acceptance record, review history, and workflow artifacts.
+- `POST /workflows/{workflow_run_id}/review-result` — Validate (`review_performed=true` + exact ZIP SHA-256) and import `CHATGPT_REVIEW_RESULT.json` as unverified (`review_result_imported_unverified` for `approved`; `409` if workflow not completed; `422` on invalid payload or checksum mismatch).
+- `POST /workflows/{workflow_run_id}/review-accept` — Explicitly accept a previously imported review result with `operator_id` and `confirm_operator_reviewed=true` (`review_accepted`, keeping `commercial_ready=false`).

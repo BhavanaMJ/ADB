@@ -7,3 +7,4 @@ class ValidationEngineError(Exception):
 
 class DeduplicationError(Exception):
     """Raised when the deduplication pipeline fails."""
+

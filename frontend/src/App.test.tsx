@@ -427,6 +427,7 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
             review_package_checksum: "abc123",
             review_state: "review_pending",
             latest_review_result: null,
+            latest_acceptance: null,
             review_history: [],
             export_manifest: {
               project_id: "proj-1",
@@ -477,6 +478,7 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
         <ReviewStatusPanel
           workflowRunId="wf-1"
           onImportReviewResult={async () => {}}
+          onAcceptReviewResult={async () => {}}
           exportsData={{
             workflow_run_id: "wf-1",
             project_id: "proj-1",
@@ -484,8 +486,30 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
             export_manifest: null,
             review_package_exists: true,
             review_package_checksum: "abc123",
-            review_state: "review_pending",
-            latest_review_result: null,
+            review_state: "review_result_imported_unverified",
+            latest_review_result: {
+              review_result_id: "rev-res-1",
+              imported_at: "2026-12-02T00:00:00Z",
+              verified_by_operator: false,
+              accepted: false,
+              review_state: "review_result_imported_unverified",
+              commercial_ready: false,
+              release_ready: false,
+              result: {
+                workflow_id: "wf-1",
+                dataset_name: "DemoQA",
+                review_status: "approved",
+                findings: [],
+                severity: "info",
+                affected_record_ids: [],
+                recommended_actions: [],
+                reviewer_type: "chatgpt_independent",
+                reviewed_at: "2026-12-02T00:00:00Z",
+                review_package_checksum: "a".repeat(64),
+                review_performed: true,
+              },
+            },
+            latest_acceptance: null,
             review_history: [],
             artifacts: [],
           }}
@@ -520,8 +544,12 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
     expect(screen.getByText(/model_accuracy/i)).toBeInTheDocument();
     expect(screen.getByText(/commercial_ready=false/i)).toBeInTheDocument();
     expect(
-      screen.getByText(/Review Pending \(Independent QA Not Yet Imported\)/i)
+      screen.getByText(/Review Result Imported \(Unverified/i)
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Explicit Operator Acceptance Required/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/wf=wf-1/i)).toBeInTheDocument();
     expect(screen.getAllByRole("link", { name: /Download/i })).toHaveLength(2);
   });
 });

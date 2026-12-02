@@ -4,6 +4,7 @@ import type {
   DatasetArtifact,
   DatasetSpecCreateInput,
   DatasetSpecification,
+  ImportedReviewEnvelope,
   LLMProviderSummary,
   PaginatedProjects,
   Project,
@@ -11,6 +12,8 @@ import type {
   ProjectStatus,
   ProjectStorage,
   ProviderHealth,
+  ReviewAcceptanceRecord,
+  ReviewAcceptanceRequest,
   SystemHealth,
   WorkflowBenchmarkResponse,
   WorkflowExportsResponse,
@@ -184,9 +187,22 @@ export const apiClient = {
   importReviewResult(
     workflowRunId: string,
     payload: ChatGPTReviewResult
-  ): Promise<ChatGPTReviewResult> {
-    return request<ChatGPTReviewResult>(
+  ): Promise<ImportedReviewEnvelope> {
+    return request<ImportedReviewEnvelope>(
       `/api/v1/workflows/${workflowRunId}/review-result`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  acceptReviewResult(
+    workflowRunId: string,
+    payload: ReviewAcceptanceRequest
+  ): Promise<ReviewAcceptanceRecord> {
+    return request<ReviewAcceptanceRecord>(
+      `/api/v1/workflows/${workflowRunId}/review-accept`,
       {
         method: "POST",
         body: JSON.stringify(payload),

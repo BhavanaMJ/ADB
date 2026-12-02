@@ -3,6 +3,7 @@
 import json
 from typing import Any
 
+from app.exporting._immutable import save_immutable_bytes
 from app.exporting.jsonl_exporter import JsonlExporter
 from app.exporting.models import ExportedFileInfo
 from app.registries import DatasetSchemaDefinition
@@ -28,16 +29,18 @@ class HuggingFaceExporter:
         provenance_summary: dict[str, Any],
         splits: dict[str, list[dict[str, Any]]] | None = None,
         base_dir: str = "07_packaging/huggingface",
+        created_paths: list[str] | None = None,
     ) -> list[ExportedFileInfo]:
         """Export README.md, data/*.jsonl, dataset_info.json, schema.json, provenance.json."""
         exported: list[ExportedFileInfo] = []
 
         # 1. Dataset card README.md
-        readme_meta = storage.save_file(
-            project_slug,
-            f"{base_dir}/README.md",
-            dataset_card_markdown,
-            overwrite=True,
+        readme_meta, _ = save_immutable_bytes(
+            storage=storage,
+            project_slug=project_slug,
+            relative_path=f"{base_dir}/README.md",
+            data=dataset_card_markdown.encode("utf-8"),
+            created_paths=created_paths,
         )
         exported.append(
             ExportedFileInfo(
@@ -63,6 +66,7 @@ class HuggingFaceExporter:
                         records=split_rows,
                         relative_path=f"{base_dir}/data/{split_name}.jsonl",
                         split=split_name,
+                        created_paths=created_paths,
                     )
                 )
         else:
@@ -73,15 +77,19 @@ class HuggingFaceExporter:
                     records=records,
                     relative_path=f"{base_dir}/data/dataset.jsonl",
                     split="full",
+                    created_paths=created_paths,
                 )
             )
 
         # 3. Schema JSON
-        schema_meta = storage.save_file(
-            project_slug,
-            f"{base_dir}/schema.json",
-            json.dumps(schema.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            overwrite=True,
+        schema_meta, _ = save_immutable_bytes(
+            storage=storage,
+            project_slug=project_slug,
+            relative_path=f"{base_dir}/schema.json",
+            data=json.dumps(schema.model_dump(mode="json"), indent=2, ensure_ascii=False).encode(
+                "utf-8"
+            ),
+            created_paths=created_paths,
         )
         exported.append(
             ExportedFileInfo(
@@ -96,10 +104,11 @@ class HuggingFaceExporter:
         )
 
         # 4. Provenance JSON
-        prov_meta = storage.save_file(
-            project_slug,
-            f"{base_dir}/provenance.json",
-            json.dumps(
+        prov_meta, _ = save_immutable_bytes(
+            storage=storage,
+            project_slug=project_slug,
+            relative_path=f"{base_dir}/provenance.json",
+            data=json.dumps(
                 {
                     "dataset_name": dataset_name,
                     "dataset_version": dataset_version,
@@ -109,8 +118,8 @@ class HuggingFaceExporter:
                 },
                 indent=2,
                 ensure_ascii=False,
-            ),
-            overwrite=True,
+            ).encode("utf-8"),
+            created_paths=created_paths,
         )
         exported.append(
             ExportedFileInfo(
@@ -141,11 +150,12 @@ class HuggingFaceExporter:
             "splits": split_info,
             "commercial_ready": False,
         }
-        info_meta = storage.save_file(
-            project_slug,
-            f"{base_dir}/dataset_info.json",
-            json.dumps(info_payload, indent=2, ensure_ascii=False),
-            overwrite=True,
+        info_meta, _ = save_immutable_bytes(
+            storage=storage,
+            project_slug=project_slug,
+            relative_path=f"{base_dir}/dataset_info.json",
+            data=json.dumps(info_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+            created_paths=created_paths,
         )
         exported.append(
             ExportedFileInfo(
@@ -159,3 +169,4 @@ class HuggingFaceExporter:
             )
         )
         return exported
+

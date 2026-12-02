@@ -11,7 +11,12 @@ from app.storage.exceptions import (
     WorkspaceDeletionNotConfirmedError,
 )
 from app.storage.local_storage import PROJECT_WORKSPACE_DIRS, LocalStorage
-from app.storage.path_manager import PathManager, sanitize_slug, validate_slug
+from app.storage.path_manager import (
+    PathManager,
+    sanitize_slug,
+    validate_slug,
+    workflow_artifact_prefix,
+)
 from app.storage.storage_service import StorageService, get_storage_service
 
 __all__ = [
@@ -33,4 +38,5 @@ __all__ = [
     "get_storage_service",
     "sanitize_slug",
     "validate_slug",
+    "workflow_artifact_prefix",
 ]
