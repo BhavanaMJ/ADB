@@ -106,17 +106,17 @@ def _write_temp_lock_file(directory: Path, payload_bytes: bytes) -> Path:
     return tmp_path
 
 
-def _inspect_lock_file(
+def _inspect_lock_with_identity(
     lock_path: Path, *, stale_after_seconds: float
-) -> tuple[bool, str | None, str]:
-    """Inspect an existing lock file and return `(is_stale, owner_token, status_detail)`.
+) -> tuple[bool, str | None, str | None, str]:
+    """Inspect an existing lock file and return `(is_stale, owner, identity_key, status_detail)`.
 
     Conservative recovery assumptions:
     - A valid lock payload with `expires_at > now` is treated as live and never reclaimed.
-    - A valid lock payload with `expires_at <= now` is treated as stale (crashed owner).
+    - A valid lock payload with `expires_at <= now` is treated as stale (crashed owner)
+      with `identity_key = f"owner:{owner}"`.
     - An unparseable/corrupt lock file is only treated as stale once its filesystem mtime
-      exceeds `stale_after_seconds`; before then it is treated as potentially mid-write
-      (fail-closed).
+      exceeds `stale_after_seconds`, using `corrupt:{st_dev}:{st_ino}:{st_mtime_ns}`.
     - If reading or stat-ing fails (e.g. permission error), fail closed by raising
       `ExportEngineError`.
     """
@@ -124,7 +124,7 @@ def _inspect_lock_file(
     try:
         raw = lock_path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return False, None, "missing"
+        return False, None, None, "missing"
     except OSError as exc:
         raise ExportEngineError(
             f"Cannot inspect atomic lock {lock_path.name!r}: {exc}. "
@@ -143,22 +143,48 @@ def _inspect_lock_file(
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
         if expires_at > now:
-            return False, owner, f"active owner={owner!r} until {expires_at.isoformat()}"
-        return True, owner, f"expired owner={owner!r} at {expires_at.isoformat()}"
+            return (
+                False,
+                owner,
+                f"owner:{owner}",
+                f"active owner={owner!r} until {expires_at.isoformat()}",
+            )
+        return True, owner, f"owner:{owner}", f"expired owner={owner!r} at {expires_at.isoformat()}"
     except Exception:
         # Corrupt/legacy/empty lock file: fall back to conservative mtime check.
         try:
             st = lock_path.stat()
         except FileNotFoundError:
-            return False, None, "missing"
+            return False, None, None, "missing"
         except OSError as exc:
             raise ExportEngineError(
                 f"Cannot stat corrupt atomic lock {lock_path.name!r}: {exc}."
             ) from exc
         age = time.time() - st.st_mtime
+        identity = f"corrupt:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}"
         if age >= stale_after_seconds:
-            return True, None, f"corrupt lock aged {age:.2f}s >= {stale_after_seconds:.2f}s"
-        return False, None, f"unparseable lock aged {age:.2f}s < {stale_after_seconds:.2f}s"
+            return (
+                True,
+                None,
+                identity,
+                f"corrupt lock aged {age:.2f}s >= {stale_after_seconds:.2f}s",
+            )
+        return (
+            False,
+            None,
+            identity,
+            f"unparseable lock aged {age:.2f}s < {stale_after_seconds:.2f}s",
+        )
+
+
+def _inspect_lock_file(
+    lock_path: Path, *, stale_after_seconds: float
+) -> tuple[bool, str | None, str]:
+    """Compatibility wrapper returning `(is_stale, owner_token, status_detail)`."""
+    is_stale, owner, _, status = _inspect_lock_with_identity(
+        lock_path, stale_after_seconds=stale_after_seconds
+    )
+    return is_stale, owner, status
 
 
 def _unlink_if_owner(lock_path: Path, owner_token: str) -> None:
@@ -173,6 +199,85 @@ def _unlink_if_owner(lock_path: Path, owner_token: str) -> None:
     except Exception:
         # Fail closed: never delete a lock whose ownership cannot be confirmed.
         pass
+
+
+def _build_lock_payload_bytes(owner_token: str, stale_after_seconds: float) -> bytes:
+    """Serialize an owner-tokenized lock payload with conservative expiry."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "owner": owner_token,
+        "pid": os.getpid(),
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(seconds=stale_after_seconds)).isoformat(),
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def _acquire_recovery_lock(
+    *,
+    recovery_lock_path: Path,
+    stale_after_seconds: float,
+) -> tuple[str | None, str]:
+    """Atomically acquire `.recovering` lock, using an exclusive per-owner takeover guard.
+
+    Returns `(rec_token, status_detail)`. When `rec_token` is None, recovery ownership was
+    not obtained (live recovery lock in progress or contended takeover) and the caller must
+    retry or fail closed.
+    """
+    rec_token = str(uuid.uuid4())
+    rec_tmp = _write_temp_lock_file(
+        recovery_lock_path.parent,
+        _build_lock_payload_bytes(rec_token, stale_after_seconds),
+    )
+    try:
+        os.link(rec_tmp, recovery_lock_path)
+        rec_tmp.unlink(missing_ok=True)
+        return rec_token, "acquired"
+    except FileExistsError:
+        pass
+    except Exception:
+        rec_tmp.unlink(missing_ok=True)
+        raise
+
+    rec_stale, _, rec_identity, rec_status = _inspect_lock_with_identity(
+        recovery_lock_path, stale_after_seconds=stale_after_seconds
+    )
+    if not rec_stale or rec_identity is None:
+        rec_tmp.unlink(missing_ok=True)
+        return None, f"recovery lock {rec_status}"
+
+    # Exclusive transition guard keyed by the specific stale identity being replaced.
+    guard_key = hashlib.sha256(rec_identity.encode("utf-8")).hexdigest()[:16]
+    guard_path = recovery_lock_path.with_name(f"{recovery_lock_path.name}.takeover.{guard_key}")
+    guard_token = str(uuid.uuid4())
+    guard_tmp = _write_temp_lock_file(
+        recovery_lock_path.parent,
+        _build_lock_payload_bytes(guard_token, stale_after_seconds),
+    )
+    try:
+        try:
+            os.link(guard_tmp, guard_path)
+        except FileExistsError:
+            rec_tmp.unlink(missing_ok=True)
+            return None, f"recovery takeover already in progress for {rec_identity}"
+    finally:
+        guard_tmp.unlink(missing_ok=True)
+
+    try:
+        still_stale, _, current_identity, current_status = _inspect_lock_with_identity(
+            recovery_lock_path, stale_after_seconds=stale_after_seconds
+        )
+        if not still_stale or current_identity != rec_identity:
+            rec_tmp.unlink(missing_ok=True)
+            return None, f"recovery lock changed during takeover ({current_status})"
+        try:
+            os.replace(rec_tmp, recovery_lock_path)
+        except Exception:
+            rec_tmp.unlink(missing_ok=True)
+            raise
+        return rec_token, "recovered"
+    finally:
+        _unlink_if_owner(guard_path, guard_token)
 
 
 @contextmanager
@@ -199,15 +304,9 @@ def atomic_version_lock(
     last_status = "contended"
 
     while True:
-        now = datetime.now(timezone.utc)
-        payload = {
-            "owner": owner_token,
-            "pid": os.getpid(),
-            "created_at": now.isoformat(),
-            "expires_at": (now + timedelta(seconds=stale_after_seconds)).isoformat(),
-        }
-        payload_bytes = json.dumps(payload).encode("utf-8")
-        tmp_path = _write_temp_lock_file(lock_path.parent, payload_bytes)
+        tmp_path = _write_temp_lock_file(
+            lock_path.parent, _build_lock_payload_bytes(owner_token, stale_after_seconds)
+        )
         try:
             os.link(tmp_path, lock_path)
             tmp_path.unlink(missing_ok=True)
@@ -222,59 +321,22 @@ def atomic_version_lock(
             lock_path, stale_after_seconds=stale_after_seconds
         )
         if is_stale:
-            # Attempt atomic ownership transition guarded by a short-lived .recovering lock.
-            rec_token = str(uuid.uuid4())
-            rec_now = datetime.now(timezone.utc)
-            rec_payload = json.dumps(
-                {
-                    "owner": rec_token,
-                    "pid": os.getpid(),
-                    "created_at": rec_now.isoformat(),
-                    "expires_at": (
-                        rec_now + timedelta(seconds=stale_after_seconds)
-                    ).isoformat(),
-                }
-            ).encode("utf-8")
-            rec_tmp = _write_temp_lock_file(lock_path.parent, rec_payload)
-            acquired_recovery = False
-            try:
-                try:
-                    os.link(rec_tmp, recovery_lock_path)
-                    acquired_recovery = True
-                except FileExistsError:
-                    # Check if the recovery lock itself is stale from a crashed recoverer.
-                    rec_stale, _, _ = _inspect_lock_file(
-                        recovery_lock_path, stale_after_seconds=stale_after_seconds
-                    )
-                    if rec_stale:
-                        try:
-                            os.replace(rec_tmp, recovery_lock_path)
-                            acquired_recovery = True
-                        except OSError:
-                            acquired_recovery = False
-                    else:
-                        acquired_recovery = False
-            finally:
-                rec_tmp.unlink(missing_ok=True)
-
-            if acquired_recovery:
+            rec_token, rec_status = _acquire_recovery_lock(
+                recovery_lock_path=recovery_lock_path,
+                stale_after_seconds=stale_after_seconds,
+            )
+            if rec_token is None:
+                last_status = rec_status
+            else:
                 try:
                     still_stale, current_owner, last_status = _inspect_lock_file(
                         lock_path, stale_after_seconds=stale_after_seconds
                     )
                     if still_stale and current_owner == stale_owner:
-                        swap_now = datetime.now(timezone.utc)
-                        swap_payload = json.dumps(
-                            {
-                                "owner": owner_token,
-                                "pid": os.getpid(),
-                                "created_at": swap_now.isoformat(),
-                                "expires_at": (
-                                    swap_now + timedelta(seconds=stale_after_seconds)
-                                ).isoformat(),
-                            }
-                        ).encode("utf-8")
-                        swap_tmp = _write_temp_lock_file(lock_path.parent, swap_payload)
+                        swap_tmp = _write_temp_lock_file(
+                            lock_path.parent,
+                            _build_lock_payload_bytes(owner_token, stale_after_seconds),
+                        )
                         try:
                             os.replace(swap_tmp, lock_path)
                         except Exception:

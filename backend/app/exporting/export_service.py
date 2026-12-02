@@ -1,7 +1,9 @@
 """Coordinated, immutable, concurrency-safe, workflow-scoped dataset export service."""
 
+import contextlib
 import hashlib
 import json
+import logging
 import shutil
 import threading
 import time
@@ -31,6 +33,8 @@ from app.exporting.review_package_generator import ReviewPackageGenerator
 from app.registries import DatasetSchemaDefinition
 from app.storage import LocalStorage, StorageService, workflow_artifact_prefix
 from app.storage.exceptions import FileNotFoundStorageError
+
+logger = logging.getLogger(__name__)
 
 
 def _export_spec_digest(
@@ -97,9 +101,11 @@ class _ReservationRenewer:
         self._ttl = ttl_seconds
         self._interval = max(0.02, ttl_seconds / 3.0)
         self._stop = threading.Event()
+        self._stop_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._failure: ExportEngineError | None = None
         self._started = False
+        self._shutdown_acknowledged = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self) -> None:
@@ -107,17 +113,26 @@ class _ReservationRenewer:
             self._started = True
         self._thread.start()
 
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=5.0)
+    def stop(self, timeout_seconds: float = 5.0) -> None:
+        """Stop the renewer and guarantee thread termination before returning.
+
+        Raises `ExportEngineError` if the thread remains alive after `timeout_seconds`
+        so callers defer cleanup/release instead of racing with a live renewer.
+        """
+        with self._stop_lock:
+            self._stop.set()
             if self._thread.is_alive():
-                with self._state_lock:
-                    if self._failure is None:
-                        self._failure = ExportEngineError(
-                            "Reservation lease renewer failed to stop cleanly for "
-                            f"{self._res_rel!r}."
-                        )
+                self._thread.join(timeout=timeout_seconds)
+            if self._thread.is_alive():
+                err = ExportEngineError(
+                    f"Reservation lease renewer for {self._res_rel!r} did not terminate "
+                    f"within {timeout_seconds:.1f}s; deferring cleanup and reservation release "
+                    "to prevent concurrent reservation access."
+                )
+                self._record_failure(err)
+                raise err
+            with self._state_lock:
+                self._shutdown_acknowledged = True
 
     def _record_failure(self, exc: ExportEngineError) -> None:
         with self._state_lock:
@@ -134,15 +149,23 @@ class _ReservationRenewer:
                     f"Reservation lease renewal thread stopped unexpectedly for {self._res_rel!r}."
                 )
 
+    def _is_stopping(self) -> bool:
+        if self._stop.is_set():
+            return True
+        with self._state_lock:
+            return self._shutdown_acknowledged
+
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
+            if self._is_stopping():
+                return
             try:
                 with atomic_version_lock(
                     storage=self._storage,
                     project_slug=self._project_slug,
                     lock_rel_path=self._lock_rel,
                 ):
-                    if self._stop.is_set():
+                    if self._is_stopping():
                         return
                     raw = self._storage.read_file(self._project_slug, self._res_rel).decode(
                         "utf-8"
@@ -159,7 +182,7 @@ class _ReservationRenewer:
                     now = datetime.now(timezone.utc)
                     data["expires_at"] = (now + timedelta(seconds=self._ttl)).isoformat()
                     data["heartbeat_at"] = now.isoformat()
-                    if self._stop.is_set():
+                    if self._is_stopping():
                         return
                     write_bytes_atomic(
                         storage=self._storage,
@@ -568,6 +591,7 @@ class ExportService:
 
         exported_files: list[ExportedFileInfo] = []
         created_paths: list[str] = []
+        primary_exc: BaseException | None = None
 
         try:
             if after_reserve_hook is not None:
@@ -798,28 +822,43 @@ class ExportService:
                 release_ready=False,
                 manifest=manifest,
             )
-        except Exception:
-            renewer.stop()
-            if before_cleanup_hook is not None:
-                before_cleanup_hook()
-            self._cleanup_and_release_if_owned(
-                storage=storage,
-                project_slug=project_slug,
-                res_rel=reservation_rel,
-                lock_rel=lock_rel,
-                owner_token=owner_token,
-                created_paths=created_paths,
-            )
+        except BaseException as exc:
+            primary_exc = exc
             raise
         finally:
-            renewer.stop()
-            self._release_if_owned(
-                storage=storage,
-                project_slug=project_slug,
-                res_rel=reservation_rel,
-                lock_rel=lock_rel,
-                owner_token=owner_token,
-            )
+            try:
+                renewer.stop()
+            except ExportEngineError as stop_exc:
+                # Renewer is still alive: never run cleanup/release concurrently.
+                logger.error(
+                    "Renewer failed to terminate for %s; deferring cleanup/release: %s",
+                    reservation_rel,
+                    stop_exc,
+                )
+                if primary_exc is None:
+                    raise stop_exc
+                with contextlib.suppress(Exception):
+                    primary_exc.__renewer_stop_error__ = stop_exc  # type: ignore[attr-defined]
+            else:
+                if primary_exc is not None:
+                    if before_cleanup_hook is not None:
+                        before_cleanup_hook()
+                    self._cleanup_and_release_if_owned(
+                        storage=storage,
+                        project_slug=project_slug,
+                        res_rel=reservation_rel,
+                        lock_rel=lock_rel,
+                        owner_token=owner_token,
+                        created_paths=created_paths,
+                    )
+                else:
+                    self._release_if_owned(
+                        storage=storage,
+                        project_slug=project_slug,
+                        res_rel=reservation_rel,
+                        lock_rel=lock_rel,
+                        owner_token=owner_token,
+                    )
 
     @classmethod
     def _verify_lease_health_and_ownership(

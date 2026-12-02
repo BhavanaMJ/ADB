@@ -1908,3 +1908,331 @@ def test_atomic_version_lock_crash_recovery_and_owner_fencing(tmp_path: Path) ->
         pass
     assert (projects_dir / "lock-proj" / res.manifest_path).exists()
     assert (projects_dir / "lock-proj" / intact_res_rel).exists()
+
+
+def test_recovery_lock_takeover_race_and_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent stale .recovering takeover has a single winner and fenced cleanup."""
+    import hashlib
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    from app.exporting import _immutable as imm_mod
+    from app.exporting._immutable import (
+        _acquire_recovery_lock,
+        _unlink_if_owner,
+        atomic_version_lock,
+    )
+    from app.exporting.export_service import ExportService
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("rec-proj")
+    packaging = projects_dir / "rec-proj" / "workflows/wf-rec/07_packaging"
+    packaging.mkdir(parents=True, exist_ok=True)
+    rec_lock = packaging / ".v1.lease.lock.recovering"
+
+    # 1, 2, 3. Two threads race on the same stale .recovering lock -> single winner
+    stale_rec_owner = "crashed-recoverer-1"
+    rec_lock.write_text(
+        json.dumps(
+            {
+                "owner": stale_rec_owner,
+                "pid": 77777,
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    barrier = threading.Barrier(2)
+    winners: list[str] = []
+    losers: list[str] = []
+
+    def _compete() -> None:
+        barrier.wait(timeout=2.0)
+        tok, _ = _acquire_recovery_lock(
+            recovery_lock_path=rec_lock,
+            stale_after_seconds=30.0,
+        )
+        if tok is not None:
+            winners.append(tok)
+        else:
+            losers.append("lost")
+
+    t1 = threading.Thread(target=_compete)
+    t2 = threading.Thread(target=_compete)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(winners) == 1
+    assert len(losers) == 1
+    winner_tok = winners[0]
+    on_disk = json.loads(rec_lock.read_text(encoding="utf-8"))
+    assert on_disk["owner"] == winner_tok
+
+    # 4. Stale recoverer's cleanup cannot remove the winner's live recovery lock
+    _unlink_if_owner(rec_lock, stale_rec_owner)
+    assert rec_lock.exists()
+    assert json.loads(rec_lock.read_text(encoding="utf-8"))["owner"] == winner_tok
+    _unlink_if_owner(rec_lock, winner_tok)
+    assert not rec_lock.exists()
+
+    # 5. Recovery transition failure leaves main lock and completed export intact
+    svc = ExportService()
+    schema = SchemaRegistry(Settings().resolved_schemas_dir).load_schema("qa-pairs")
+    res = svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="rec-proj",
+        workflow_id="wf-completed",
+        dataset_name="CompletedDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=_sample_records(),  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    comp_pkg = projects_dir / "rec-proj" / "workflows/wf-completed/07_packaging"
+    main_lock = comp_pkg / ".v1.lease.lock"
+    comp_rec_lock = comp_pkg / ".v1.lease.lock.recovering"
+    stale_main_owner = "crashed-main"
+    stale_rec_owner_2 = "crashed-rec-2"
+    main_lock.write_text(
+        json.dumps(
+            {
+                "owner": stale_main_owner,
+                "pid": 111,
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    comp_rec_lock.write_text(
+        json.dumps(
+            {
+                "owner": stale_rec_owner_2,
+                "pid": 222,
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Simulate an active takeover guard already held for stale_rec_owner_2
+    guard_key = hashlib.sha256(f"owner:{stale_rec_owner_2}".encode()).hexdigest()[:16]
+    guard_file = comp_pkg / f".v1.lease.lock.recovering.takeover.{guard_key}"
+    guard_file.write_text(
+        json.dumps(
+            {
+                "owner": "other-recoverer",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (
+        pytest.raises(ExportEngineError, match="takeover already in progress"),
+        atomic_version_lock(
+            storage=storage,
+            project_slug="rec-proj",
+            lock_rel_path="workflows/wf-completed/07_packaging/.v1.lease.lock",
+            timeout_seconds=0.06,
+            stale_after_seconds=30.0,
+        ),
+    ):
+        pass
+    assert main_lock.exists()
+    assert json.loads(main_lock.read_text(encoding="utf-8"))["owner"] == stale_main_owner
+    assert (projects_dir / "rec-proj" / res.manifest_path).exists()
+    _ = imm_mod
+
+
+def test_renewer_shutdown_ordering_and_primary_exception_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Renewer must terminate before cleanup/release, and primary errors are preserved."""
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    from app.exporting import export_service as svc_mod
+    from app.exporting._immutable import write_bytes_atomic
+    from app.exporting.export_service import ExportService, _ReservationRenewer
+
+    projects_dir = tmp_path / "projects"
+    storage = StorageService(LocalStorage(projects_dir))
+    storage.create_project_workspace("shut-proj")
+    schema = SchemaRegistry(Settings().resolved_schemas_dir).load_schema("qa-pairs")
+    svc = ExportService()
+
+    # 1, 2, 3, 4. Blocked renewer defers cleanup/release on timeout; unblocked completes cleanly
+    entered_write = threading.Event()
+    allow_write_finish = threading.Event()
+    write_count = 0
+    real_write_atomic = svc_mod.write_bytes_atomic
+
+    def _blocking_write(**kwargs: object) -> None:
+        nonlocal write_count
+        write_count += 1
+        entered_write.set()
+        allow_write_finish.wait(timeout=5.0)
+        real_write_atomic(**kwargs)  # type: ignore[arg-type]
+
+    res_rel = "workflows/wf-block/07_packaging/.v1.reservation"
+    lock_rel = "workflows/wf-block/07_packaging/.v1.lease.lock"
+    write_bytes_atomic(
+        storage=storage,
+        project_slug="shut-proj",
+        relative_path=res_rel,
+        data=json.dumps(
+            {
+                "owner": "shut-owner",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat(),
+            }
+        ).encode("utf-8"),
+    )
+    monkeypatch.setattr(svc_mod, "write_bytes_atomic", _blocking_write)
+    renewer = _ReservationRenewer(
+        storage=storage,
+        project_slug="shut-proj",
+        res_rel=res_rel,
+        lock_rel=lock_rel,
+        owner_token="shut-owner",
+        ttl_seconds=0.06,
+    )
+    renewer.start()
+    assert entered_write.wait(timeout=2.0)
+
+    # stop() fails closed while renewer thread is still alive
+    with pytest.raises(ExportEngineError, match="did not terminate"):
+        renewer.stop(timeout_seconds=0.05)
+    assert renewer._thread.is_alive()
+
+    # Allow blocked op to finish -> subsequent stop() succeeds & no further writes occur
+    allow_write_finish.set()
+    renewer.stop(timeout_seconds=2.0)
+    assert not renewer._thread.is_alive()
+    assert renewer._shutdown_acknowledged is True
+    count_at_stop = write_count
+    time.sleep(0.08)
+    assert write_count == count_at_stop
+    monkeypatch.setattr(svc_mod, "write_bytes_atomic", real_write_atomic)
+
+    # 5. Primary export exception preserved when renewer stop() also fails; cleanup deferred
+    entered_block_2 = threading.Event()
+    allow_block_2 = threading.Event()
+    cleanup_called = False
+
+    def _blocking_write_2(**kwargs: object) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            entered_block_2.set()
+            allow_block_2.wait(timeout=5.0)
+        real_write_atomic(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(svc_mod, "write_bytes_atomic", _blocking_write_2)
+    orig_stop = _ReservationRenewer.stop
+
+    def _short_stop(self: _ReservationRenewer, timeout_seconds: float = 0.05) -> None:
+        orig_stop(self, timeout_seconds=0.05)
+
+    monkeypatch.setattr(_ReservationRenewer, "stop", _short_stop)
+
+    def _primary_fail(_ver: int) -> None:
+        assert entered_block_2.wait(timeout=2.0)
+        raise RuntimeError("primary export failure")
+
+    def _mark_cleanup() -> None:
+        nonlocal cleanup_called
+        cleanup_called = True
+
+    with pytest.raises(RuntimeError, match="primary export failure"):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="shut-proj",
+            workflow_id="wf-primary",
+            dataset_name="PrimaryFailDS",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=_sample_records(),  # type: ignore[arg-type]
+            include_review_package=False,
+            reservation_ttl_seconds=0.06,
+            after_reserve_hook=_primary_fail,
+            before_cleanup_hook=_mark_cleanup,
+        )
+    # Cleanup was deferred because renewer could not terminate!
+    assert cleanup_called is False
+    assert (
+        projects_dir / "shut-proj" / "workflows/wf-primary/07_packaging/.v1.reservation"
+    ).exists()
+    allow_block_2.set()
+    time.sleep(0.08)
+    monkeypatch.setattr(_ReservationRenewer, "stop", orig_stop)
+    monkeypatch.setattr(svc_mod, "write_bytes_atomic", real_write_atomic)
+
+    # 6. Normal success and ordinary failure terminate renewer BEFORE release/cleanup
+    events: list[str] = []
+    real_stop = _ReservationRenewer.stop
+    real_release = ExportService._release_if_owned
+    real_cleanup = ExportService._cleanup_and_release_if_owned
+
+    def _tracked_stop(self: _ReservationRenewer, timeout_seconds: float = 5.0) -> None:
+        real_stop(self, timeout_seconds=timeout_seconds)
+        assert not self._thread.is_alive()
+        events.append("stop_done")
+
+    @classmethod  # type: ignore[misc]
+    def _tracked_release(cls: type[ExportService], **kwargs: object) -> None:
+        events.append("release")
+        real_release(**kwargs)  # type: ignore[arg-type]
+
+    @classmethod  # type: ignore[misc]
+    def _tracked_cleanup(cls: type[ExportService], **kwargs: object) -> None:
+        events.append("cleanup")
+        real_cleanup(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_ReservationRenewer, "stop", _tracked_stop)
+    monkeypatch.setattr(ExportService, "_release_if_owned", _tracked_release)
+    monkeypatch.setattr(ExportService, "_cleanup_and_release_if_owned", _tracked_cleanup)
+
+    # Normal success ordering
+    svc.export_dataset(
+        storage=storage,
+        project_id="p1",
+        project_slug="shut-proj",
+        workflow_id="wf-ord-ok",
+        dataset_name="OrderOkDS",
+        dataset_type="qa-pairs",
+        schema=schema,
+        records=_sample_records(),  # type: ignore[arg-type]
+        include_review_package=False,
+    )
+    assert events == ["stop_done", "release"]
+    assert not (
+        projects_dir / "shut-proj" / "workflows/wf-ord-ok/07_packaging/.v1.reservation"
+    ).exists()
+
+    # Ordinary failure ordering
+    events.clear()
+    with pytest.raises(RuntimeError, match="ordinary fail"):
+        svc.export_dataset(
+            storage=storage,
+            project_id="p1",
+            project_slug="shut-proj",
+            workflow_id="wf-ord-fail",
+            dataset_name="OrderFailDS",
+            dataset_type="qa-pairs",
+            schema=schema,
+            records=_sample_records(),  # type: ignore[arg-type]
+            include_review_package=False,
+            after_reserve_hook=lambda _v: (_ for _ in ()).throw(RuntimeError("ordinary fail")),
+        )
+    assert events == ["stop_done", "cleanup"]
+    assert not (
+        projects_dir / "shut-proj" / "workflows/wf-ord-fail/07_packaging/.v1.reservation"
+    ).exists()
