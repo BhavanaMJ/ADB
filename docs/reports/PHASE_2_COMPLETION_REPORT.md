@@ -43,14 +43,14 @@ Phase 2 transforms ADB into an agent-orchestrated dataset production system whil
 
 ## 4. Background Worker Architecture
 
-`WorkflowWorker` runs an `asyncio.Queue` consumer task started/stopped in FastAPI `lifespan`, prevents duplicate job execution (`_active_ids` + DB active-workflow check), persists `AgentRun` and `WorkflowEvent` records via callbacks, and updates `WorkflowRun` status on completion or exception.
+`WorkflowWorker` runs a SQLite-backed polling loop started/stopped in FastAPI `lifespan`, claims `PENDING` workflows atomically with `worker_id` and `lease_expires_at`, renews leases periodically during execution, protects active unexpired workflows during startup recovery, persists `AgentRun` and `WorkflowEvent` records via callbacks, and performs ownership-conditional final updates.
 
 ---
 
 ## 5. Database Models & Migrations Added
 
-- Models: `WorkflowRun` (`workflow_runs`), `AgentRun` (`agent_runs`), `WorkflowEvent` (`workflow_events`) with `WorkflowStatus` enum and `ON DELETE CASCADE` foreign keys.
-- Alembic Migration: `2272c9b78965_add_workflow_orchestration_tables.py` (upgraded from `4a5b40d98594`, downgraded `-1`, and re-upgraded cleanly).
+- Models: `WorkflowRun` (`workflow_runs` with `worker_id`, `lease_expires_at`, `heartbeat_at`), `AgentRun` (`agent_runs`), `WorkflowEvent` (`workflow_events`) with `WorkflowStatus` enum and `ON DELETE CASCADE` foreign keys.
+- Alembic Migrations: `2272c9b78965_add_workflow_orchestration_tables.py` and `fe8f8eb594e1_add_worker_lease_fields_to_workflow_runs.py` (verified fresh `upgrade head`, `downgrade -1`, `downgrade base`, and `upgrade head`).
 
 ---
 
@@ -77,15 +77,15 @@ Added `AgentRegistryPanel.tsx` and `WorkflowPanel.tsx` plus typed client methods
 
 ---
 
-## 9. Verification Results
+## 9. Verification Results (Final)
 
 Executed `./scripts/verify.sh` — all 6 stages passed:
 - `ruff check app worker tests`: `All checks passed!`
-- `mypy app worker` (strict): `Success: no issues found in 78 source files`
-- `pytest -v`: **35 passed** in 1.93s
+- `mypy app worker` (strict): `Success: no issues found in 79 source files`
+- `pytest -v`: **38 passed** in 4.08s
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): `Test Files 1 passed (1)`, `Tests 3 passed (3)`
-- `npm run build` (`tsc -b && vite build`): `built in 450ms`
+- `npm run build` (`tsc -b && vite build`): `built in 618ms`
 
 ---
 
@@ -123,8 +123,16 @@ Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upg
 
 ### Updated Verification Results
 - `ruff check app worker tests`: `All checks passed!`
-- `mypy app worker` (strict): `Success: no issues found in 78 source files`
-- `pytest -v`: **37 passed** in 3.18s
+- `mypy app worker` (strict): `Success: no issues found in 79 source files`
+- `pytest -v`: **38 passed** in 4.08s
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): **3 passed**
-- `npm run build` (`tsc -b && vite build`): `built in 455ms`
+- `npm run build` (`tsc -b && vite build`): `built in 618ms`
+
+---
+
+## 13. Final Worker Recovery & Lease Ownership Correction (Post-c9cbb8d)
+
+- Added `worker_id`, `lease_expires_at`, and `heartbeat_at` to `workflow_runs` via migration `fe8f8eb594e1_add_worker_lease_fields_to_workflow_runs.py`.
+- Implemented atomic lease assignment (`claim_pending_workflow`), periodic lease renewal (`renew_lease` / `_lease_renewal_loop`), ownership-fenced completion/failure (`complete_owned_workflow` / `fail_owned_workflow`), and expired-only startup recovery (`list_expired_running` + `reclaim_expired_workflow`).
+- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing` and `test_worker_restart_and_checkpoint_recovery`.

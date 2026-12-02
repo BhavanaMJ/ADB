@@ -1,10 +1,10 @@
 """Repository for WorkflowRun, AgentRun, and WorkflowEvent persistence."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.database.models.agent_run import AgentRun
@@ -83,18 +83,32 @@ class WorkflowRepository:
         )
         return list(self._db.scalars(stmt).all())
 
-    def list_interrupted_running(self) -> list[WorkflowRun]:
-        """Return workflows still marked RUNNING (e.g., after an unexpected restart)."""
+    def list_expired_running(self, *, now: datetime | None = None) -> list[WorkflowRun]:
+        """Return RUNNING workflows whose lease is missing or expired."""
+        current = now or datetime.now(timezone.utc)
         stmt = (
             select(WorkflowRun)
-            .where(WorkflowRun.status == WorkflowStatus.RUNNING)
+            .where(
+                WorkflowRun.status == WorkflowStatus.RUNNING,
+                or_(
+                    WorkflowRun.lease_expires_at.is_(None),
+                    WorkflowRun.lease_expires_at <= current,
+                ),
+            )
             .order_by(WorkflowRun.created_at.asc())
         )
         return list(self._db.scalars(stmt).all())
 
-    def claim_pending_workflow(self, workflow_run_id: uuid.UUID) -> WorkflowRun | None:
-        """Atomically claim a PENDING workflow for execution; returns None if already claimed."""
+    def claim_pending_workflow(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        worker_id: str = "default-worker",
+        lease_seconds: float = 60.0,
+    ) -> WorkflowRun | None:
+        """Atomically claim a PENDING workflow, assigning worker_id and an initial lease."""
         now = datetime.now(timezone.utc)
+        lease_until = now + timedelta(seconds=lease_seconds)
         stmt = (
             update(WorkflowRun)
             .where(
@@ -104,7 +118,10 @@ class WorkflowRepository:
             )
             .values(
                 status=WorkflowStatus.RUNNING,
-                started_at=now,
+                worker_id=worker_id,
+                lease_expires_at=lease_until,
+                heartbeat_at=now,
+                started_at=func.coalesce(WorkflowRun.started_at, now),
                 clarification_request=None,
                 updated_at=now,
             )
@@ -118,6 +135,179 @@ class WorkflowRepository:
         if run is not None:
             self._db.refresh(run)
         return run
+
+    def renew_lease(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        worker_id: str,
+        lease_seconds: float = 60.0,
+    ) -> bool:
+        """Renew lease and heartbeat only if this worker still owns an active lease."""
+        now = datetime.now(timezone.utc)
+        lease_until = now + timedelta(seconds=lease_seconds)
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.RUNNING,
+                WorkflowRun.worker_id == worker_id,
+                or_(
+                    WorkflowRun.lease_expires_at.is_(None),
+                    WorkflowRun.lease_expires_at > now,
+                ),
+            )
+            .values(
+                lease_expires_at=lease_until,
+                heartbeat_at=now,
+                updated_at=now,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        self._db.flush()
+        return True
+
+    def reclaim_expired_workflow(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        expected_worker_id: str | None,
+        new_status: WorkflowStatus,
+        error_message: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Atomically reclaim an expired RUNNING workflow only if still abandoned."""
+        current = now or datetime.now(timezone.utc)
+        run = self.get_by_id(workflow_run_id)
+        if run is None:
+            return False
+
+        errors = list(run.errors)
+        if error_message:
+            errors.append(error_message)
+
+        completed_at = (
+            current
+            if new_status in (WorkflowStatus.FAILED, WorkflowStatus.CANCELLED)
+            else None
+        )
+        worker_cond = (
+            WorkflowRun.worker_id == expected_worker_id
+            if expected_worker_id is not None
+            else WorkflowRun.worker_id.is_(None)
+        )
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.RUNNING,
+                worker_cond,
+                or_(
+                    WorkflowRun.lease_expires_at.is_(None),
+                    WorkflowRun.lease_expires_at <= current,
+                ),
+            )
+            .values(
+                status=new_status,
+                worker_id=None,
+                lease_expires_at=None,
+                heartbeat_at=None,
+                errors=errors,
+                completed_at=completed_at,
+                updated_at=current,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        self._db.flush()
+        return True
+
+    def complete_owned_workflow(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        worker_id: str,
+        status: WorkflowStatus,
+        current_stage: str | None,
+        revision_count: int,
+        clarification_request: dict[str, Any] | None,
+        warnings: list[str],
+        errors: list[str],
+        output_summary: dict[str, Any],
+        completed_at: datetime | None,
+    ) -> bool:
+        """Conditionally finalize a workflow and clear ownership if worker still owns it."""
+        now = datetime.now(timezone.utc)
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.RUNNING,
+                WorkflowRun.worker_id == worker_id,
+            )
+            .values(
+                status=status,
+                current_stage=current_stage,
+                revision_count=revision_count,
+                clarification_request=clarification_request,
+                warnings=warnings,
+                errors=errors,
+                output_summary=output_summary,
+                completed_at=completed_at,
+                worker_id=None,
+                lease_expires_at=None,
+                heartbeat_at=None,
+                updated_at=now,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        self._db.flush()
+        return True
+
+    def fail_owned_workflow(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        worker_id: str,
+        error_message: str,
+    ) -> bool:
+        """Conditionally mark a workflow FAILED and release ownership if worker still owns it."""
+        now = datetime.now(timezone.utc)
+        run = self.get_by_id(workflow_run_id)
+        if run is None:
+            return False
+        errors = list(run.errors) + [error_message]
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.RUNNING,
+                WorkflowRun.worker_id == worker_id,
+            )
+            .values(
+                status=WorkflowStatus.FAILED,
+                errors=errors,
+                completed_at=now,
+                worker_id=None,
+                lease_expires_at=None,
+                heartbeat_at=None,
+                updated_at=now,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        self._db.flush()
+        return True
 
     def update_workflow_run(
         self,

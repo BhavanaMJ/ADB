@@ -1,4 +1,4 @@
-"""Durable background worker executing LangGraph dataset workflows with SQLite recovery."""
+"""Durable background worker with lease ownership, renewal, and safe SQLite recovery."""
 
 import asyncio
 import uuid
@@ -26,7 +26,7 @@ logger = get_logger(__name__)
 
 
 class WorkflowWorker:
-    """Durable async background worker backed by SQLite job claiming and checkpointing."""
+    """Durable async background worker with lease-based ownership and SQLite recovery."""
 
     def __init__(
         self,
@@ -37,6 +37,9 @@ class WorkflowWorker:
         checkpoint_db_path: Path | None = None,
         poll_interval_seconds: float = 0.2,
         enable_polling: bool = True,
+        worker_id: str | None = None,
+        lease_duration_seconds: float = 60.0,
+        lease_renew_interval_seconds: float | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._session_factory = session_factory or get_session_factory()
@@ -48,9 +51,21 @@ class WorkflowWorker:
         )
         self._poll_interval = poll_interval_seconds
         self._enable_polling = enable_polling
+        self._worker_id = worker_id or f"worker-{uuid.uuid4().hex[:12]}"
+        self._lease_duration = lease_duration_seconds
+        self._lease_renew_interval = (
+            lease_renew_interval_seconds
+            if lease_renew_interval_seconds is not None
+            else max(0.05, lease_duration_seconds / 3.0)
+        )
         self._wake_event: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
         self._running = False
+
+    @property
+    def worker_id(self) -> str:
+        """Return this worker instance's unique ownership identifier."""
+        return self._worker_id
 
     @property
     def is_running(self) -> bool:
@@ -63,7 +78,7 @@ class WorkflowWorker:
         return self._checkpoint_db_path
 
     async def start(self) -> None:
-        """Recover interrupted/pending workflows and start the DB polling loop."""
+        """Recover abandoned workflows and start the DB polling loop."""
         if self._running:
             return
         self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,8 +86,12 @@ class WorkflowWorker:
         self._wake_event = asyncio.Event()
         self._running = True
         if self._enable_polling:
-            self._task = asyncio.create_task(self._consume_loop(), name="adb-workflow-worker")
-        logger.info("WorkflowWorker started (checkpoint_db=%s)", self._checkpoint_db_path)
+            self._task = asyncio.create_task(self._consume_loop(), name=f"adb-{self._worker_id}")
+        logger.info(
+            "WorkflowWorker started worker_id=%s checkpoint_db=%s",
+            self._worker_id,
+            self._checkpoint_db_path,
+        )
 
     async def stop(self) -> None:
         """Gracefully stop polling without discarding persisted pending workflows."""
@@ -85,7 +104,7 @@ class WorkflowWorker:
                 await self._task
             self._task = None
         self._wake_event = None
-        logger.info("WorkflowWorker stopped")
+        logger.info("WorkflowWorker stopped worker_id=%s", self._worker_id)
 
     def enqueue(self, workflow_run_id: uuid.UUID) -> bool:
         """Wake the polling loop to claim a persisted pending workflow."""
@@ -99,80 +118,122 @@ class WorkflowWorker:
         return True
 
     async def recover_on_startup(self) -> None:
-        """Inspect interrupted RUNNING workflows and recover from checkpoints or fail safely."""
+        """Inspect only expired RUNNING workflows; never touch workflows with active leases."""
         self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
         async with AsyncSqliteSaver.from_conn_string(str(self._checkpoint_db_path)) as checkpointer:
             with self._session_factory() as db:
                 repo = WorkflowRepository(db)
-                interrupted = repo.list_interrupted_running()
-                for run in interrupted:
+                expired = repo.list_expired_running()
+                recovered_count = 0
+                for run in expired:
+                    expected_owner = run.worker_id
                     if run.cancellation_requested:
-                        repo.update_workflow_run(
-                            run,
-                            status=WorkflowStatus.CANCELLED,
-                            completed_at=datetime.now(timezone.utc),
-                        )
-                        repo.add_event(
-                            workflow_run_id=run.id,
-                            event_type="status_changed",
-                            stage=run.current_stage,
-                            message="Interrupted workflow cancelled on startup recovery",
-                        )
+                        if repo.reclaim_expired_workflow(
+                            run.id,
+                            expected_worker_id=expected_owner,
+                            new_status=WorkflowStatus.CANCELLED,
+                        ):
+                            repo.add_event(
+                                workflow_run_id=run.id,
+                                event_type="status_changed",
+                                stage=run.current_stage,
+                                message=(
+                                    "Expired interrupted workflow cancelled on startup recovery"
+                                ),
+                            )
+                            recovered_count += 1
                         continue
 
                     config = {"configurable": {"thread_id": str(run.id)}}
                     ckpt = await checkpointer.aget_tuple(config)  # type: ignore[arg-type]
                     if ckpt is not None:
-                        repo.update_workflow_run(run, status=WorkflowStatus.PENDING)
-                        repo.add_event(
-                            workflow_run_id=run.id,
-                            event_type="recovery_queued",
-                            stage=run.current_stage,
-                            message=(
-                                "Interrupted running workflow recovered from checkpoint "
-                                "and re-queued as pending"
-                            ),
-                        )
-                    else:
-                        repo.update_workflow_run(
-                            run,
-                            status=WorkflowStatus.FAILED,
-                            errors=list(run.errors)
-                            + ["Workflow interrupted before a persistent checkpoint was saved"],
-                            completed_at=datetime.now(timezone.utc),
-                        )
+                        if repo.reclaim_expired_workflow(
+                            run.id,
+                            expected_worker_id=expected_owner,
+                            new_status=WorkflowStatus.PENDING,
+                        ):
+                            repo.add_event(
+                                workflow_run_id=run.id,
+                                event_type="recovery_queued",
+                                stage=run.current_stage,
+                                message=(
+                                    f"Expired workflow (previous owner={expected_owner}) "
+                                    "recovered from checkpoint and re-queued as pending"
+                                ),
+                            )
+                            recovered_count += 1
+                    elif repo.reclaim_expired_workflow(
+                        run.id,
+                        expected_worker_id=expected_owner,
+                        new_status=WorkflowStatus.FAILED,
+                        error_message=(
+                            "Workflow lease expired before a persistent checkpoint was saved"
+                        ),
+                    ):
                         repo.add_event(
                             workflow_run_id=run.id,
                             event_type="error",
                             stage=run.current_stage,
-                            message="Interrupted workflow marked failed: no recoverable checkpoint",
+                            message="Expired workflow marked failed: no recoverable checkpoint",
                         )
+                        recovered_count += 1
 
                 pending_count = len(repo.list_pending(limit=100))
                 db.commit()
-                if interrupted or pending_count:
+                if recovered_count or pending_count:
                     logger.info(
-                        "Startup recovery complete: interrupted=%d pending=%d",
-                        len(interrupted),
+                        "Startup recovery worker_id=%s reclaimed=%d pending=%d",
+                        self._worker_id,
+                        recovered_count,
                         pending_count,
                     )
 
     def claim_next_pending(self) -> uuid.UUID | None:
-        """Atomically claim the next persisted PENDING workflow in SQLite."""
+        """Atomically claim the next persisted PENDING workflow with worker_id and lease."""
         with self._session_factory() as db:
             repo = WorkflowRepository(db)
             candidates = repo.list_pending(limit=5)
             for candidate in candidates:
-                claimed = repo.claim_pending_workflow(candidate.id)
+                claimed = repo.claim_pending_workflow(
+                    candidate.id,
+                    worker_id=self._worker_id,
+                    lease_seconds=self._lease_duration,
+                )
                 if claimed is not None:
                     repo.add_event(
                         workflow_run_id=claimed.id,
                         event_type="status_changed",
-                        message="Workflow claimed and execution started",
+                        message=f"Workflow claimed by {self._worker_id}",
                     )
                     db.commit()
                     return claimed.id
         return None
+
+    def renew_workflow_lease(self, workflow_run_id: uuid.UUID) -> bool:
+        """Renew the execution lease for a workflow owned by this worker."""
+        with self._session_factory() as db:
+            repo = WorkflowRepository(db)
+            renewed = repo.renew_lease(
+                workflow_run_id,
+                worker_id=self._worker_id,
+                lease_seconds=self._lease_duration,
+            )
+            if renewed:
+                db.commit()
+            return renewed
+
+    async def _lease_renewal_loop(self, workflow_run_id: uuid.UUID) -> None:
+        """Periodically renew the lease while this worker executes a workflow."""
+        while True:
+            await asyncio.sleep(self._lease_renew_interval)
+            renewed = self.renew_workflow_lease(workflow_run_id)
+            if not renewed:
+                logger.warning(
+                    "Lost lease ownership for workflow_run_id=%s worker_id=%s",
+                    workflow_run_id,
+                    self._worker_id,
+                )
+                return
 
     async def _consume_loop(self) -> None:
         while self._running:
@@ -212,7 +273,7 @@ class WorkflowWorker:
         *,
         already_claimed: bool = False,
     ) -> None:
-        """Execute or resume a persisted WorkflowRun using AsyncSqliteSaver checkpoints."""
+        """Execute or resume a persisted WorkflowRun under lease ownership."""
         with self._session_factory() as db:
             repo = WorkflowRepository(db)
             run = repo.get_by_id(workflow_run_id)
@@ -241,25 +302,30 @@ class WorkflowWorker:
                     )
                     db.commit()
                     return
-                claimed = repo.claim_pending_workflow(workflow_run_id)
+                claimed = repo.claim_pending_workflow(
+                    workflow_run_id,
+                    worker_id=self._worker_id,
+                    lease_seconds=self._lease_duration,
+                )
                 if claimed is None:
                     return
                 repo.add_event(
                     workflow_run_id=claimed.id,
                     event_type="status_changed",
-                    message="Workflow execution started",
+                    message=f"Workflow execution started by {self._worker_id}",
                 )
                 db.commit()
                 run = claimed
+            elif run.worker_id != self._worker_id or run.status != WorkflowStatus.RUNNING:
+                return
 
             project = db.get(Project, run.project_id)
             spec = db.get(DatasetSpecification, run.specification_id)
             if project is None or spec is None:
-                repo.update_workflow_run(
-                    run,
-                    status=WorkflowStatus.FAILED,
-                    errors=["Associated project or specification no longer exists"],
-                    completed_at=datetime.now(timezone.utc),
+                repo.fail_owned_workflow(
+                    workflow_run_id,
+                    worker_id=self._worker_id,
+                    error_message="Associated project or specification no longer exists",
                 )
                 db.commit()
                 return
@@ -355,6 +421,10 @@ class WorkflowWorker:
                 return bool(latest is not None and latest.cancellation_requested)
 
         self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+        renew_task = asyncio.create_task(
+            self._lease_renewal_loop(workflow_run_id),
+            name=f"lease-{workflow_run_id}",
+        )
         try:
             context = self._build_context()
             async with AsyncSqliteSaver.from_conn_string(
@@ -371,7 +441,6 @@ class WorkflowWorker:
                 snapshot = await graph.aget_state(config)  # type: ignore[arg-type]
 
                 if snapshot.values:
-                    # Preserve prior checkpointed state (research, records, plan, etc.)
                     if snapshot.next:
                         if human_decision is not None:
                             await graph.aupdate_state(
@@ -396,14 +465,12 @@ class WorkflowWorker:
             logger.exception("Workflow execution error id=%s", workflow_run_id)
             with self._session_factory() as err_db:
                 err_repo = WorkflowRepository(err_db)
-                err_run = err_repo.get_by_id(workflow_run_id)
-                if err_run is not None:
-                    err_repo.update_workflow_run(
-                        err_run,
-                        status=WorkflowStatus.FAILED,
-                        errors=list(err_run.errors) + [str(exc)],
-                        completed_at=datetime.now(timezone.utc),
-                    )
+                updated = err_repo.fail_owned_workflow(
+                    workflow_run_id,
+                    worker_id=self._worker_id,
+                    error_message=str(exc),
+                )
+                if updated:
                     err_repo.add_event(
                         workflow_run_id=workflow_run_id,
                         event_type="error",
@@ -411,6 +478,10 @@ class WorkflowWorker:
                     )
                     err_db.commit()
             return
+        finally:
+            renew_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await renew_task
 
         status_str = str(final_state.get("status") or "failed")
         mapped_status = WorkflowStatus(status_str)
@@ -423,25 +494,25 @@ class WorkflowWorker:
 
         with self._session_factory() as fin_db:
             fin_repo = WorkflowRepository(fin_db)
-            fin_run = fin_repo.get_by_id(workflow_run_id)
-            if fin_run is not None:
-                fin_repo.update_workflow_run(
-                    fin_run,
-                    status=mapped_status,
-                    current_stage=final_state.get("current_stage"),
-                    revision_count=int(final_state.get("revision_count") or 0),
-                    clarification_request=final_state.get("clarification_request"),
-                    warnings=list(final_state.get("warnings") or []),
-                    errors=list(final_state.get("errors") or []),
-                    output_summary={
-                        "schema_id": final_state.get("schema_id"),
-                        "schema_version": final_state.get("schema_version"),
-                        "curated_count": len(final_state.get("curated_records") or []),
-                        "export_result": final_state.get("export_result"),
-                        "benchmark_result": final_state.get("benchmark_result"),
-                    },
-                    completed_at=datetime.now(timezone.utc) if is_terminal else None,
-                )
+            updated = fin_repo.complete_owned_workflow(
+                workflow_run_id,
+                worker_id=self._worker_id,
+                status=mapped_status,
+                current_stage=final_state.get("current_stage"),
+                revision_count=int(final_state.get("revision_count") or 0),
+                clarification_request=final_state.get("clarification_request"),
+                warnings=list(final_state.get("warnings") or []),
+                errors=list(final_state.get("errors") or []),
+                output_summary={
+                    "schema_id": final_state.get("schema_id"),
+                    "schema_version": final_state.get("schema_version"),
+                    "curated_count": len(final_state.get("curated_records") or []),
+                    "export_result": final_state.get("export_result"),
+                    "benchmark_result": final_state.get("benchmark_result"),
+                },
+                completed_at=datetime.now(timezone.utc) if is_terminal else None,
+            )
+            if updated:
                 fin_repo.add_event(
                     workflow_run_id=workflow_run_id,
                     event_type="status_changed",
@@ -449,6 +520,12 @@ class WorkflowWorker:
                     message=f"Workflow reached status={mapped_status.value}",
                 )
                 fin_db.commit()
+            else:
+                logger.warning(
+                    "Skipped final update for workflow_run_id=%s: ownership lost by worker_id=%s",
+                    workflow_run_id,
+                    self._worker_id,
+                )
 
 
 _worker_singleton: WorkflowWorker | None = None

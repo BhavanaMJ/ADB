@@ -418,6 +418,9 @@ async def test_worker_restart_and_checkpoint_recovery(tmp_path: Path) -> None:
         )
 
     # Simulate an interrupted RUNNING workflow that HAS a persistent checkpoint
+    # and an EXPIRED lease -> Worker 3 recovers it.
+    from datetime import datetime, timedelta, timezone
+
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
     async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as cp:
@@ -429,6 +432,8 @@ async def test_worker_restart_and_checkpoint_recovery(tmp_path: Path) -> None:
         r = repo.get_by_id(pending_id)
         assert r is not None
         repo.update_workflow_run(r, status=WorkflowStatus.RUNNING, completed_at=None)
+        r.worker_id = "crashed-worker"
+        r.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
         db.commit()
 
     worker3 = WorkflowWorker(
@@ -442,3 +447,135 @@ async def test_worker_restart_and_checkpoint_recovery(tmp_path: Path) -> None:
         recovered = WorkflowRepository(db).get_by_id(pending_id)
         assert recovered is not None
         assert recovered.status == WorkflowStatus.PENDING
+        assert recovered.worker_id is None
+        assert recovered.lease_expires_at is None
+
+
+async def test_two_worker_active_lease_protection_and_ownership_fencing(tmp_path: Path) -> None:
+    """Active leases protect running jobs; expired leases are recovered; stale workers fenced."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    db_url = f"sqlite:///{tmp_path / 'lease_test.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = tmp_path / "lease_ckpt.sqlite"
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    base_settings = Settings()
+    settings = Settings(
+        adb_workspace_root=base_settings.adb_workspace_root,
+        projects_dir=str(projects_dir),
+        database_url=db_url,
+        default_local_model="llama3.1:8b",
+    )
+
+    with session_factory() as db:
+        proj_svc = ProjectService(db=db, storage=StorageService(LocalStorage(projects_dir)))
+        proj = proj_svc.create_project(ProjectCreateRequest(name="Lease Proj", category="qa"))
+        spec = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="LeaseQA",
+                dataset_type="qa-pairs",
+                description="Lease protection test",
+                target_size=1,
+            ),
+        )
+        wf_repo = WorkflowRepository(db)
+        run = wf_repo.create_workflow_run(project_id=proj.id, specification_id=spec.id)
+        db.commit()
+        run_id = run.id
+
+    worker_a = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-a",
+        lease_duration_seconds=0.25,
+        lease_renew_interval_seconds=0.08,
+    )
+    worker_b = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-b",
+        lease_duration_seconds=0.25,
+        lease_renew_interval_seconds=0.08,
+    )
+
+    # 1. Worker A claims the workflow; Worker B cannot claim it simultaneously.
+    assert worker_a.claim_next_pending() == run_id
+    assert worker_b.claim_next_pending() is None
+
+    with session_factory() as db:
+        claimed = WorkflowRepository(db).get_by_id(run_id)
+        assert claimed is not None
+        assert claimed.worker_id == "worker-a"
+        assert claimed.lease_expires_at is not None
+        assert claimed.lease_expires_at.tzinfo == timezone.utc
+        assert claimed.heartbeat_at is not None
+        assert claimed.heartbeat_at.tzinfo == timezone.utc
+        initial_expiry = claimed.lease_expires_at
+
+    # 2. Worker B starts while Worker A holds an active lease -> Worker B must NOT touch it.
+    await worker_b.recover_on_startup()
+    with session_factory() as db:
+        still_running = WorkflowRepository(db).get_by_id(run_id)
+        assert still_running is not None
+        assert still_running.status == WorkflowStatus.RUNNING
+        assert still_running.worker_id == "worker-a"
+
+    # 3. Worker A renews its lease; Worker B cannot renew Worker A's lease.
+    await asyncio.sleep(0.05)
+    assert worker_a.renew_workflow_lease(run_id) is True
+    assert worker_b.renew_workflow_lease(run_id) is False
+    with session_factory() as db:
+        renewed = WorkflowRepository(db).get_by_id(run_id)
+        assert renewed is not None
+        assert renewed.lease_expires_at is not None
+        assert renewed.lease_expires_at > initial_expiry
+
+    # 4. Worker A stops renewing and its lease expires -> Worker B safely recovers it.
+    await asyncio.sleep(0.30)
+    await worker_b.recover_on_startup()
+    with session_factory() as db:
+        reclaimed = WorkflowRepository(db).get_by_id(run_id)
+        assert reclaimed is not None
+        # No checkpoint existed yet, so it is safely marked FAILED (never left RUNNING).
+        assert reclaimed.status == WorkflowStatus.FAILED
+        assert reclaimed.worker_id is None
+        assert reclaimed.lease_expires_at is None
+
+    # 5. Former Worker A cannot overwrite state after ownership was lost.
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        assert (
+            repo.complete_owned_workflow(
+                run_id,
+                worker_id="worker-a",
+                status=WorkflowStatus.COMPLETED,
+                current_stage="exporter",
+                revision_count=0,
+                clarification_request=None,
+                warnings=[],
+                errors=[],
+                output_summary={},
+                completed_at=datetime.now(timezone.utc),
+            )
+            is False
+        )
+        assert (
+            repo.fail_owned_workflow(
+                run_id,
+                worker_id="worker-a",
+                error_message="stale worker error",
+            )
+            is False
+        )
