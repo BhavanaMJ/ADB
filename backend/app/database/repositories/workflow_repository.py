@@ -241,7 +241,7 @@ class WorkflowRepository:
         output_summary: dict[str, Any],
         completed_at: datetime | None,
     ) -> bool:
-        """Conditionally finalize a workflow and clear ownership if worker still owns it."""
+        """Conditionally finalize a workflow only if worker owns an unexpired lease."""
         now = datetime.now(timezone.utc)
         stmt = (
             update(WorkflowRun)
@@ -249,6 +249,8 @@ class WorkflowRepository:
                 WorkflowRun.id == workflow_run_id,
                 WorkflowRun.status == WorkflowStatus.RUNNING,
                 WorkflowRun.worker_id == worker_id,
+                WorkflowRun.lease_expires_at.is_not(None),
+                WorkflowRun.lease_expires_at > now,
             )
             .values(
                 status=status,
@@ -279,7 +281,7 @@ class WorkflowRepository:
         worker_id: str,
         error_message: str,
     ) -> bool:
-        """Conditionally mark a workflow FAILED and release ownership if worker still owns it."""
+        """Conditionally mark a workflow FAILED only if worker owns an unexpired lease."""
         now = datetime.now(timezone.utc)
         run = self.get_by_id(workflow_run_id)
         if run is None:
@@ -291,6 +293,8 @@ class WorkflowRepository:
                 WorkflowRun.id == workflow_run_id,
                 WorkflowRun.status == WorkflowStatus.RUNNING,
                 WorkflowRun.worker_id == worker_id,
+                WorkflowRun.lease_expires_at.is_not(None),
+                WorkflowRun.lease_expires_at > now,
             )
             .values(
                 status=WorkflowStatus.FAILED,
@@ -308,6 +312,95 @@ class WorkflowRepository:
             return False
         self._db.flush()
         return True
+
+    def verify_and_touch_ownership(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        worker_id: str,
+    ) -> bool:
+        """Acquire SQLite write lock and verify worker owns a valid RUNNING lease."""
+        now = datetime.now(timezone.utc)
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.RUNNING,
+                WorkflowRun.worker_id == worker_id,
+                WorkflowRun.lease_expires_at.is_not(None),
+                WorkflowRun.lease_expires_at > now,
+            )
+            .values(heartbeat_at=now, updated_at=now)
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        return True
+
+    def add_agent_run_if_owned(
+        self,
+        *,
+        workflow_run_id: uuid.UUID,
+        worker_id: str,
+        agent_name: str,
+        stage_order: int,
+        attempt: int,
+        status: str,
+        input_summary: dict[str, Any],
+        output_summary: dict[str, Any],
+        warnings: list[str],
+        errors: list[str],
+        model_provider: str | None,
+        model_name: str | None,
+        prompt_version: str | None,
+        usage_metadata: dict[str, Any],
+        duration_ms: float,
+        started_at: datetime,
+        completed_at: datetime,
+    ) -> AgentRun | None:
+        """Atomically verify lease ownership and record an AgentRun."""
+        if not self.verify_and_touch_ownership(workflow_run_id, worker_id=worker_id):
+            return None
+        return self.add_agent_run(
+            workflow_run_id=workflow_run_id,
+            agent_name=agent_name,
+            stage_order=stage_order,
+            attempt=attempt,
+            status=status,
+            input_summary=input_summary,
+            output_summary=output_summary,
+            warnings=warnings,
+            errors=errors,
+            model_provider=model_provider,
+            model_name=model_name,
+            prompt_version=prompt_version,
+            usage_metadata=usage_metadata,
+            duration_ms=duration_ms,
+            started_at=started_at,
+            completed_at=completed_at,
+        )
+
+    def add_event_if_owned(
+        self,
+        *,
+        workflow_run_id: uuid.UUID,
+        worker_id: str,
+        event_type: str,
+        message: str,
+        stage: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> WorkflowEvent | None:
+        """Atomically verify lease ownership and record a WorkflowEvent."""
+        if not self.verify_and_touch_ownership(workflow_run_id, worker_id=worker_id):
+            return None
+        return self.add_event(
+            workflow_run_id=workflow_run_id,
+            event_type=event_type,
+            message=message,
+            stage=stage,
+            payload=payload,
+        )
 
     def update_workflow_run(
         self,

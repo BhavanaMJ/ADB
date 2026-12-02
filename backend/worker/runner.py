@@ -1,13 +1,21 @@
-"""Durable background worker with lease ownership, renewal, and safe SQLite recovery."""
+"""Durable background worker with lease-loss propagation, callback & checkpoint fencing."""
 
 import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+)
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -25,8 +33,65 @@ from app.workflows import WorkflowGraphState, build_dataset_workflow_graph
 logger = get_logger(__name__)
 
 
+class LeaseLostError(Exception):
+    """Raised when a worker loses lease ownership during active workflow execution."""
+
+
+class FencedCheckpointSaver(BaseCheckpointSaver[Any]):
+    """Checkpoint saver proxy that blocks checkpoint writes once lease ownership is lost."""
+
+    def __init__(
+        self,
+        inner: BaseCheckpointSaver[Any],
+        *,
+        ensure_owned: Callable[[], bool],
+    ) -> None:
+        super().__init__(serde=inner.serde)
+        self._inner = inner
+        self._ensure_owned = ensure_owned
+
+    def get_next_version(self, current: str | None, channel: None) -> str:
+        return str(self._inner.get_next_version(current, channel))
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        return await self._inner.aget_tuple(config)
+
+    async def alist(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> AsyncIterator[CheckpointTuple]:
+        async for item in self._inner.alist(config, filter=filter, before=before, limit=limit):
+            yield item
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        if not self._ensure_owned():
+            raise LeaseLostError("Cannot write checkpoint: worker lease lost")
+        return await self._inner.aput(config, checkpoint, metadata, new_versions)
+
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        if not self._ensure_owned():
+            raise LeaseLostError("Cannot write checkpoint writes: worker lease lost")
+        await self._inner.aput_writes(config, writes, task_id, task_path=task_path)
+
+
 class WorkflowWorker:
-    """Durable async background worker with lease-based ownership and SQLite recovery."""
+    """Durable async background worker with lease-based ownership and execution fencing."""
 
     def __init__(
         self,
@@ -222,18 +287,114 @@ class WorkflowWorker:
                 db.commit()
             return renewed
 
-    async def _lease_renewal_loop(self, workflow_run_id: uuid.UUID) -> None:
-        """Periodically renew the lease while this worker executes a workflow."""
-        while True:
-            await asyncio.sleep(self._lease_renew_interval)
-            renewed = self.renew_workflow_lease(workflow_run_id)
-            if not renewed:
-                logger.warning(
-                    "Lost lease ownership for workflow_run_id=%s worker_id=%s",
-                    workflow_run_id,
-                    self._worker_id,
-                )
+    def _has_active_ownership(self, workflow_run_id: uuid.UUID) -> bool:
+        """Verify in SQLite that this worker still holds an unexpired lease."""
+        with self._session_factory() as db:
+            repo = WorkflowRepository(db)
+            ok = repo.verify_and_touch_ownership(workflow_run_id, worker_id=self._worker_id)
+            if ok:
+                db.commit()
+            return ok
+
+    async def _lease_renewal_loop(
+        self,
+        workflow_run_id: uuid.UUID,
+        lease_lost_event: asyncio.Event,
+    ) -> None:
+        """Periodically renew the lease and signal lease_lost_event immediately on loss."""
+        try:
+            while True:
+                await asyncio.sleep(self._lease_renew_interval)
+                renewed = self.renew_workflow_lease(workflow_run_id)
+                if not renewed:
+                    logger.warning(
+                        "Lease ownership lost for workflow_run_id=%s worker_id=%s",
+                        workflow_run_id,
+                        self._worker_id,
+                    )
+                    lease_lost_event.set()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "Lease renewal error for workflow_run_id=%s worker_id=%s: %s",
+                workflow_run_id,
+                self._worker_id,
+                str(exc),
+            )
+            lease_lost_event.set()
+
+    def build_fenced_callbacks(
+        self,
+        workflow_run_id: uuid.UUID,
+        lease_lost_event: asyncio.Event,
+    ) -> tuple[
+        Callable[[AgentResult[Any], int, int], None],
+        Callable[[str, str, str], None],
+    ]:
+        """Build ownership-fenced persistence callbacks for agent runs and transitions."""
+
+        def _on_agent_result(
+            result: AgentResult[Any],
+            stage_order: int,
+            attempt: int,
+        ) -> None:
+            if lease_lost_event.is_set():
                 return
+            with self._session_factory() as cb_db:
+                cb_repo = WorkflowRepository(cb_db)
+                output_summary: dict[str, Any] = {}
+                if result.output is not None:
+                    dumped = result.output.model_dump()
+                    dumped.pop("records", None)
+                    dumped.pop("curated_records", None)
+                    dumped.pop("findings", None)
+                    output_summary = dumped
+
+                written = cb_repo.add_agent_run_if_owned(
+                    workflow_run_id=workflow_run_id,
+                    worker_id=self._worker_id,
+                    agent_name=result.agent_name.value,
+                    stage_order=stage_order,
+                    attempt=attempt,
+                    status=result.status.value,
+                    input_summary=result.input_summary,
+                    output_summary=output_summary,
+                    warnings=result.warnings,
+                    errors=result.errors,
+                    model_provider=result.model_provider,
+                    model_name=result.model_name,
+                    prompt_version=result.prompt_version,
+                    usage_metadata=result.usage_metadata,
+                    duration_ms=result.duration_ms,
+                    started_at=result.started_at,
+                    completed_at=result.completed_at,
+                )
+                if written is not None:
+                    cb_db.commit()
+                else:
+                    lease_lost_event.set()
+
+        def _on_transition(from_stage: str, to_stage: str, reason: str) -> None:
+            if lease_lost_event.is_set():
+                return
+            with self._session_factory() as cb_db:
+                cb_repo = WorkflowRepository(cb_db)
+                written = cb_repo.add_event_if_owned(
+                    workflow_run_id=workflow_run_id,
+                    worker_id=self._worker_id,
+                    event_type="transition",
+                    stage=from_stage,
+                    message=f"{from_stage} -> {to_stage} ({reason})",
+                    payload={"from": from_stage, "to": to_stage, "reason": reason},
+                )
+                if written is not None:
+                    cb_db.commit()
+                else:
+                    lease_lost_event.set()
+
+        return _on_agent_result, _on_transition
 
     async def _consume_loop(self) -> None:
         while self._running:
@@ -273,7 +434,7 @@ class WorkflowWorker:
         *,
         already_claimed: bool = False,
     ) -> None:
-        """Execute or resume a persisted WorkflowRun under lease ownership."""
+        """Execute or resume a persisted WorkflowRun with immediate lease-loss fencing."""
         with self._session_factory() as db:
             repo = WorkflowRepository(db)
             run = repo.get_by_id(workflow_run_id)
@@ -367,101 +528,124 @@ class WorkflowWorker:
             }
             human_decision = run.human_decision
 
-        def _on_agent_result(
-            result: AgentResult[Any],
-            stage_order: int,
-            attempt: int,
-        ) -> None:
-            with self._session_factory() as cb_db:
-                cb_repo = WorkflowRepository(cb_db)
-                output_summary: dict[str, Any] = {}
-                if result.output is not None:
-                    dumped = result.output.model_dump()
-                    dumped.pop("records", None)
-                    dumped.pop("curated_records", None)
-                    dumped.pop("findings", None)
-                    output_summary = dumped
-
-                cb_repo.add_agent_run(
-                    workflow_run_id=workflow_run_id,
-                    agent_name=result.agent_name.value,
-                    stage_order=stage_order,
-                    attempt=attempt,
-                    status=result.status.value,
-                    input_summary=result.input_summary,
-                    output_summary=output_summary,
-                    warnings=result.warnings,
-                    errors=result.errors,
-                    model_provider=result.model_provider,
-                    model_name=result.model_name,
-                    prompt_version=result.prompt_version,
-                    usage_metadata=result.usage_metadata,
-                    duration_ms=result.duration_ms,
-                    started_at=result.started_at,
-                    completed_at=result.completed_at,
-                )
-                cb_db.commit()
-
-        def _on_transition(from_stage: str, to_stage: str, reason: str) -> None:
-            with self._session_factory() as cb_db:
-                cb_repo = WorkflowRepository(cb_db)
-                cb_repo.add_event(
-                    workflow_run_id=workflow_run_id,
-                    event_type="transition",
-                    stage=from_stage,
-                    message=f"{from_stage} -> {to_stage} ({reason})",
-                    payload={"from": from_stage, "to": to_stage, "reason": reason},
-                )
-                cb_db.commit()
+        lease_lost_event = asyncio.Event()
+        on_agent_result, on_transition = self.build_fenced_callbacks(
+            workflow_run_id, lease_lost_event
+        )
 
         def _check_cancel() -> bool:
+            if lease_lost_event.is_set():
+                return True
             with self._session_factory() as cb_db:
                 cb_repo = WorkflowRepository(cb_db)
                 latest = cb_repo.get_by_id(workflow_run_id)
                 return bool(latest is not None and latest.cancellation_requested)
 
+        def _ensure_owned() -> bool:
+            if lease_lost_event.is_set():
+                return False
+            owned = self._has_active_ownership(workflow_run_id)
+            if not owned:
+                lease_lost_event.set()
+            return owned
+
         self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
         renew_task = asyncio.create_task(
-            self._lease_renewal_loop(workflow_run_id),
+            self._lease_renewal_loop(workflow_run_id, lease_lost_event),
             name=f"lease-{workflow_run_id}",
         )
+        lease_wait_task = asyncio.create_task(
+            lease_lost_event.wait(),
+            name=f"lease-wait-{workflow_run_id}",
+        )
+        graph_task: asyncio.Task[dict[str, Any]] | None = None
+        final_state: dict[str, Any] | None = None
+
         try:
             context = self._build_context()
             async with AsyncSqliteSaver.from_conn_string(
                 str(self._checkpoint_db_path)
-            ) as checkpointer:
+            ) as raw_checkpointer:
+                fenced_checkpointer = FencedCheckpointSaver(
+                    raw_checkpointer,
+                    ensure_owned=_ensure_owned,
+                )
                 graph = build_dataset_workflow_graph(
                     context=context,
-                    on_agent_result=_on_agent_result,
-                    on_transition=_on_transition,
+                    on_agent_result=on_agent_result,
+                    on_transition=on_transition,
                     check_cancel=_check_cancel,
-                    checkpointer=checkpointer,
+                    checkpointer=fenced_checkpointer,
                 )
                 config: dict[str, Any] = {"configurable": {"thread_id": str(workflow_run_id)}}
-                snapshot = await graph.aget_state(config)  # type: ignore[arg-type]
 
-                if snapshot.values:
-                    if snapshot.next:
-                        if human_decision is not None:
-                            await graph.aupdate_state(
-                                config,  # type: ignore[arg-type]
-                                {
-                                    "human_decision": human_decision,
-                                    "clarification_request": None,
-                                    "status": "running",
-                                },
+                async def _run_graph() -> dict[str, Any]:
+                    snapshot = await graph.aget_state(config)  # type: ignore[arg-type]
+                    if snapshot.values:
+                        if snapshot.next:
+                            if human_decision is not None:
+                                await graph.aupdate_state(
+                                    config,  # type: ignore[arg-type]
+                                    {
+                                        "human_decision": human_decision,
+                                        "clarification_request": None,
+                                        "status": "running",
+                                    },
+                                )
+                            return dict(
+                                await graph.ainvoke(None, config=config)  # type: ignore[arg-type]
                             )
-                        final_state = await graph.ainvoke(None, config=config)  # type: ignore[arg-type]
-                    else:
                         merged = dict(snapshot.values)
                         merged["human_decision"] = human_decision
                         merged["clarification_request"] = None
                         merged["status"] = "running"
                         merged["resume_from_stage"] = initial_state.get("resume_from_stage")
-                        final_state = await graph.ainvoke(merged, config=config)  # type: ignore[arg-type]
-                else:
-                    final_state = await graph.ainvoke(initial_state, config=config)  # type: ignore[arg-type]
+                        return dict(
+                            await graph.ainvoke(merged, config=config)  # type: ignore[arg-type]
+                        )
+                    return dict(
+                        await graph.ainvoke(initial_state, config=config)  # type: ignore[arg-type]
+                    )
+
+                graph_task = asyncio.create_task(_run_graph(), name=f"graph-{workflow_run_id}")
+                done, _pending = await asyncio.wait(
+                    {graph_task, lease_wait_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if lease_lost_event.is_set() or lease_wait_task in done:
+                    logger.warning(
+                        "Cancelling graph execution after lease loss "
+                        "workflow_run_id=%s worker_id=%s",
+                        workflow_run_id,
+                        self._worker_id,
+                    )
+                    if not graph_task.done():
+                        graph_task.cancel()
+                        with suppress(asyncio.CancelledError, LeaseLostError):
+                            await graph_task
+                    return
+
+                final_state = await graph_task
+        except LeaseLostError:
+            logger.warning(
+                "Aborted graph execution on LeaseLostError workflow_run_id=%s worker_id=%s",
+                workflow_run_id,
+                self._worker_id,
+            )
+            return
+        except asyncio.CancelledError:
+            if lease_lost_event.is_set():
+                return
+            raise
         except Exception as exc:
+            if lease_lost_event.is_set():
+                logger.warning(
+                    "Suppressing post-lease-loss exception workflow_run_id=%s worker_id=%s",
+                    workflow_run_id,
+                    self._worker_id,
+                )
+                return
             logger.exception("Workflow execution error id=%s", workflow_run_id)
             with self._session_factory() as err_db:
                 err_repo = WorkflowRepository(err_db)
@@ -480,8 +664,18 @@ class WorkflowWorker:
             return
         finally:
             renew_task.cancel()
+            lease_wait_task.cancel()
+            if graph_task is not None and not graph_task.done():
+                graph_task.cancel()
+                with suppress(asyncio.CancelledError, LeaseLostError):
+                    await graph_task
             with suppress(asyncio.CancelledError):
                 await renew_task
+            with suppress(asyncio.CancelledError):
+                await lease_wait_task
+
+        if final_state is None or lease_lost_event.is_set():
+            return
 
         status_str = str(final_state.get("status") or "failed")
         mapped_status = WorkflowStatus(status_str)

@@ -579,3 +579,200 @@ async def test_two_worker_active_lease_protection_and_ownership_fencing(tmp_path
             )
             is False
         )
+
+
+async def test_active_execution_lease_loss_cancels_graph_and_fences_callbacks(
+    tmp_path: Path,
+) -> None:
+    """Tests A, B, C: active execution cancels on lease loss, callbacks & finalization fenced."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from app.agents import AgentExecutionStatus, AgentName, AgentResult
+    from app.agents.planner.agent import PlannerOutput
+
+    db_url = f"sqlite:///{tmp_path / 'race.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = tmp_path / "race_ckpt.sqlite"
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    base_settings = Settings()
+    settings = Settings(
+        adb_workspace_root=base_settings.adb_workspace_root,
+        projects_dir=str(projects_dir),
+        database_url=db_url,
+        default_local_model="llama3.1:8b",
+    )
+
+    with session_factory() as db:
+        proj_svc = ProjectService(db=db, storage=StorageService(LocalStorage(projects_dir)))
+        proj = proj_svc.create_project(ProjectCreateRequest(name="Race Proj", category="qa"))
+        spec = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="RaceQA",
+                dataset_type="qa-pairs",
+                description="Race test",
+                target_size=1,
+            ),
+        )
+        run = WorkflowRepository(db).create_workflow_run(
+            project_id=proj.id,
+            specification_id=spec.id,
+        )
+        db.commit()
+        run_id = run.id
+
+    agent_entered = asyncio.Event()
+
+    class SlowMockTransport(httpx.AsyncBaseTransport):
+        def __init__(self, inner: httpx.MockTransport) -> None:
+            self._inner = inner
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            agent_entered.set()
+            # Block until cancelled by lease-loss fencing
+            await asyncio.sleep(10.0)
+            return self._inner.handle_request(request)
+
+    def make_slow_router() -> ModelRouter:
+        ollama = OllamaProvider(
+            default_model="llama3.1:8b",
+            client=httpx.AsyncClient(
+                transport=SlowMockTransport(_make_full_pipeline_transport())
+            ),
+        )
+        router = ModelRouter(settings=settings, providers={LLMProviderName.OLLAMA: ollama})
+        for t in (TaskType.RESEARCH, TaskType.GENERATION, TaskType.CONTENT_REVIEW):
+            router.registry.set_routing_rule(
+                TaskRoutingRule(
+                    task_type=t,
+                    preferred_provider=LLMProviderName.OLLAMA,
+                    preferred_model="llama3.1:8b",
+                    fallback_provider=None,
+                )
+            )
+        return router
+
+    # Test C: Finalization fails when lease expired even if worker_id is unchanged
+    worker_c = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-c",
+        lease_duration_seconds=0.2,
+    )
+    assert worker_c.claim_next_pending() == run_id
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        r = repo.get_by_id(run_id)
+        assert r is not None
+        r.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+        assert (
+            repo.complete_owned_workflow(
+                run_id,
+                worker_id="worker-c",
+                status=WorkflowStatus.COMPLETED,
+                current_stage="exporter",
+                revision_count=0,
+                clarification_request=None,
+                warnings=[],
+                errors=[],
+                output_summary={},
+                completed_at=datetime.now(timezone.utc),
+            )
+            is False
+        )
+        assert (
+            repo.fail_owned_workflow(
+                run_id,
+                worker_id="worker-c",
+                error_message="expired",
+            )
+            is False
+        )
+        # Re-queue for Test A
+        assert repo.reclaim_expired_workflow(
+            run_id,
+            expected_worker_id="worker-c",
+            new_status=WorkflowStatus.PENDING,
+        )
+        db.commit()
+
+    # Test A: Active execution loses lease -> graph task cancelled, no post-loss writes
+    worker_a = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=make_slow_router,
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-a",
+        lease_duration_seconds=1.0,
+        lease_renew_interval_seconds=0.05,
+    )
+    assert worker_a.claim_next_pending() == run_id
+    exec_task = asyncio.create_task(
+        worker_a.execute_workflow_run(run_id, already_claimed=True)
+    )
+    await asyncio.wait_for(agent_entered.wait(), timeout=2.0)
+
+    # Simulate lease expiry & Worker B reclaiming the workflow while Worker A is blocked
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        r = repo.get_by_id(run_id)
+        assert r is not None
+        r.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+    worker_b = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=lambda: _mock_router(settings, _make_full_pipeline_transport()),
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-b",
+    )
+    await worker_b.recover_on_startup()
+
+    # Worker A's renewal loop detects lease loss and cancels exec_task promptly
+    await asyncio.wait_for(exec_task, timeout=2.0)
+
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        after_loss = repo.get_by_id(run_id)
+        assert after_loss is not None
+        # Reclaimed by Worker B as PENDING because LangGraph saved the initial checkpoint
+        assert after_loss.status == WorkflowStatus.PENDING
+        assert after_loss.worker_id is None
+        assert len(repo.list_agent_runs(run_id)) == 0
+
+    # Test B: Stale callbacks cannot persist AgentRun or WorkflowEvent after ownership loss
+    lease_lost_flag = asyncio.Event()
+    on_agent, on_trans = worker_a.build_fenced_callbacks(run_id, lease_lost_flag)
+    now = datetime.now(timezone.utc)
+    on_agent(
+        AgentResult[PlannerOutput](
+            agent_name=AgentName.PLANNER,
+            status=AgentExecutionStatus.SUCCESS,
+            output=PlannerOutput(),
+            started_at=now,
+            completed_at=now,
+            duration_ms=1.0,
+        ),
+        1,
+        1,
+    )
+    on_trans("planner", "researcher", "stale")
+    assert lease_lost_flag.is_set()
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        assert len(repo.list_agent_runs(run_id)) == 0
+        assert not any(
+            e.message == "planner -> researcher (stale)" for e in repo.list_events(run_id)
+        )
