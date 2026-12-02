@@ -9,18 +9,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.health import router as health_router
 from app.api.llm import router as llm_router
 from app.api.projects import router as projects_router
+from app.api.workflows import router as workflows_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
+from worker import get_workflow_worker
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize logging on startup and log shutdown."""
+    """Initialize logging, start background worker, and shut down cleanly."""
     settings = get_settings()
     configure_logging(level=settings.log_level, log_format=settings.log_format)
     logger = get_logger(__name__)
     logger.info("Starting %s v%s (%s)", settings.app_name, settings.app_version, settings.app_env)
+    worker = get_workflow_worker()
+    await worker.start()
     yield
+    await worker.stop()
     logger.info("Shutting down %s", settings.app_name)
 
 
@@ -46,6 +51,7 @@ def create_app() -> FastAPI:
     application.include_router(health_router, prefix="/api/v1")
     application.include_router(projects_router, prefix="/api/v1")
     application.include_router(llm_router, prefix="/api/v1")
+    application.include_router(workflows_router, prefix="/api/v1")
     return application
 
 

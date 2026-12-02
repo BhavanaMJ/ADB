@@ -1,0 +1,22 @@
+# Agent Architecture
+
+## 1. Overview
+
+`app/agents/` implements the eight specialized ADB agents on top of a shared execution contract (`BaseAgent`, `AgentExecutionContext`, `AgentResult`) in `backend/app/agents/base.py`.
+
+## 2. Shared Contract
+
+Every agent:
+- Accepts a Pydantic v2 input model and returns `AgentResult[OutputT]` with:
+  - `agent_name` (canonical `AgentName` enum)
+  - `status` (`AgentExecutionStatus`: `success`, `passed_with_warnings`, `needs_clarification`, `needs_revision`, `blocked`, `failed`, `unsupported`)
+  - `input_summary`, `output`, `warnings`, `errors`
+  - `started_at`, `completed_at`, `duration_ms`
+  - `model_provider`, `model_name`, `prompt_version`, `usage_metadata`
+- Wraps execution in `BaseAgent.run()` for standardized timing, logging, exception handling, and validation that `status == "success"` never occurs when `output is None`.
+
+## 3. LLM Gateway & Registry Integration
+
+- Agents requiring LLM inference (`planner`, `researcher`, `synthesizer`, `reviewer`) use `context.model_router` (Phase 1 LLM Gateway) exclusively—no independent provider clients exist inside agents.
+- Versioned prompts are loaded from `prompts/{agent_name}/{version}.json` via `PromptRegistry` with required-variable validation.
+- Registered dataset schemas (`schemas/`) and templates (`dataset_templates/`) are loaded via `SchemaRegistry` and `TemplateRegistry`.

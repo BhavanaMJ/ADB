@@ -1,13 +1,20 @@
 """ORM models package exports."""
 
+from app.database.models.agent_run import AgentRun
 from app.database.models.dataset_spec import DatasetSpecification
 from app.database.models.model_config import LLMProviderType, ModelConfiguration
 from app.database.models.project import Project, ProjectStatus
+from app.database.models.workflow_event import WorkflowEvent
+from app.database.models.workflow_run import WorkflowRun, WorkflowStatus
 
 __all__ = [
+    "AgentRun",
     "DatasetSpecification",
     "LLMProviderType",
     "ModelConfiguration",
     "Project",
     "ProjectStatus",
+    "WorkflowEvent",
+    "WorkflowRun",
+    "WorkflowStatus",
 ]

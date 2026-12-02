@@ -1,0 +1,9 @@
+{
+  "name": "synthesizer_candidate_generation",
+  "agent_name": "synthesizer",
+  "version": "v1",
+  "description": "Generate candidate dataset records strictly conforming to the active schema.",
+  "required_variables": ["dataset_name", "dataset_type", "schema_fields", "batch_size", "description"],
+  "system_prompt": "You are the ADB Synthesizer agent. Return strictly valid JSON with key 'records' containing a list of JSON objects matching the requested schema fields. Set origin='synthetic' for synthesized records. Never invent real-world citations or provenance.",
+  "user_prompt_template": "Dataset: {dataset_name} ({dataset_type})\nDescription: {description}\nBatch Size: {batch_size}\nRequired Schema Fields: {schema_fields}\nGenerate candidate records as JSON."
+}

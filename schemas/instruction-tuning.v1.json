@@ -1,0 +1,42 @@
+{
+  "schema_id": "instruction-tuning",
+  "version": "v1",
+  "title": "Instruction Tuning Schema",
+  "description": "Instruction-input-response format for supervised fine-tuning.",
+  "fields": [
+    {
+      "name": "record_id",
+      "field_type": "string",
+      "required": true,
+      "description": "Stable unique record identifier",
+      "min_length": 1
+    },
+    {
+      "name": "instruction",
+      "field_type": "string",
+      "required": true,
+      "description": "Task instruction",
+      "min_length": 5
+    },
+    {
+      "name": "input",
+      "field_type": "string",
+      "required": false,
+      "description": "Optional task context"
+    },
+    {
+      "name": "response",
+      "field_type": "string",
+      "required": true,
+      "description": "Expected assistant response",
+      "min_length": 2
+    },
+    {
+      "name": "origin",
+      "field_type": "string",
+      "required": true,
+      "description": "Record provenance classification",
+      "allowed_values": ["synthetic", "sourced", "transformed"]
+    }
+  ]
+}

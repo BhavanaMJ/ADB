@@ -1,0 +1,43 @@
+{
+  "schema_id": "qa-pairs",
+  "version": "v1",
+  "title": "Question-Answer Pairs Schema",
+  "description": "Standard schema for factual and reasoning question-answer datasets.",
+  "fields": [
+    {
+      "name": "record_id",
+      "field_type": "string",
+      "required": true,
+      "description": "Stable unique record identifier",
+      "min_length": 1
+    },
+    {
+      "name": "question",
+      "field_type": "string",
+      "required": true,
+      "description": "User question or prompt",
+      "min_length": 5
+    },
+    {
+      "name": "answer",
+      "field_type": "string",
+      "required": true,
+      "description": "Ground-truth or synthesized answer",
+      "min_length": 2
+    },
+    {
+      "name": "category",
+      "field_type": "string",
+      "required": true,
+      "description": "Taxonomy category label",
+      "min_length": 1
+    },
+    {
+      "name": "origin",
+      "field_type": "string",
+      "required": true,
+      "description": "Record provenance classification",
+      "allowed_values": ["synthetic", "sourced", "transformed"]
+    }
+  ]
+}

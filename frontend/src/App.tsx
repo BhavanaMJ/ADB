@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiClient } from "./api/client";
+import { AgentRegistryPanel } from "./components/AgentRegistryPanel";
 import { CreateProjectForm } from "./components/CreateProjectForm";
 import { ProjectDetails } from "./components/ProjectDetails";
 import { ProjectList } from "./components/ProjectList";
 import { ProviderStatusPanel } from "./components/ProviderStatusPanel";
 import { SpecificationPanel } from "./components/SpecificationPanel";
 import { StorageInfoPanel } from "./components/StorageInfoPanel";
+import { WorkflowPanel } from "./components/WorkflowPanel";
 import type {
+  AgentDescriptor,
   DatasetSpecCreateInput,
   DatasetSpecification,
   LLMProviderSummary,
@@ -16,6 +19,8 @@ import type {
   ProjectStorage,
   ProviderHealth,
   SystemHealth,
+  WorkflowRun,
+  WorkflowRunDetail,
 } from "./types/api";
 
 export function App() {
@@ -38,16 +43,31 @@ export function App() {
   const [providerHealth, setProviderHealth] = useState<ProviderHealth[]>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
 
+  const [agents, setAgents] = useState<AgentDescriptor[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowRun[]>([]);
+  const [loadingWorkflows, setLoadingWorkflows] = useState(false);
+  const [activeWorkflowDetail, setActiveWorkflowDetail] =
+    useState<WorkflowRunDetail | null>(null);
+
   const loadProjectContext = useCallback(async (projectId: string) => {
     setLoadingSpecs(true);
     setLoadingStorage(true);
+    setLoadingWorkflows(true);
     try {
-      const [specsData, storageData] = await Promise.all([
+      const [specsData, storageData, workflowsData] = await Promise.all([
         apiClient.listSpecifications(projectId),
         apiClient.getProjectStorage(projectId),
+        apiClient.listProjectWorkflows(projectId),
       ]);
       setSpecifications(specsData);
       setStorage(storageData);
+      setWorkflows(workflowsData);
+      if (workflowsData.length > 0) {
+        const detail = await apiClient.getWorkflowDetail(workflowsData[0].id);
+        setActiveWorkflowDetail(detail);
+      } else {
+        setActiveWorkflowDetail(null);
+      }
     } catch (err: unknown) {
       setApiError(
         err instanceof Error ? err.message : "Failed to load project details"
@@ -55,20 +75,24 @@ export function App() {
     } finally {
       setLoadingSpecs(false);
       setLoadingStorage(false);
+      setLoadingWorkflows(false);
     }
   }, []);
 
   const loadInitialData = useCallback(async () => {
     setLoadingProjects(true);
     try {
-      const [healthData, projectsData, providersData] = await Promise.all([
-        apiClient.getSystemHealth(),
-        apiClient.listProjects(),
-        apiClient.listLLMProviders(),
-      ]);
+      const [healthData, projectsData, providersData, agentsData] =
+        await Promise.all([
+          apiClient.getSystemHealth(),
+          apiClient.listProjects(),
+          apiClient.listLLMProviders(),
+          apiClient.listAgents(),
+        ]);
       setSystemHealth(healthData);
       setProjects(projectsData.items);
       setProviders(providersData.providers);
+      setAgents(agentsData);
       setApiError(null);
 
       if (projectsData.items.length > 0) {
@@ -146,6 +170,51 @@ export function App() {
     }
   }
 
+  async function handleStartWorkflow(specificationId: string) {
+    if (!selectedProject) return;
+    try {
+      const created = await apiClient.startWorkflow(
+        selectedProject.id,
+        specificationId
+      );
+      setWorkflows((prev) => [created, ...prev]);
+      const detail = await apiClient.getWorkflowDetail(created.id);
+      setActiveWorkflowDetail(detail);
+    } catch (err: unknown) {
+      setApiError(
+        err instanceof Error ? err.message : "Failed to start workflow"
+      );
+    }
+  }
+
+  async function handleSelectWorkflow(workflowRunId: string) {
+    const detail = await apiClient.getWorkflowDetail(workflowRunId);
+    setActiveWorkflowDetail(detail);
+  }
+
+  async function handleRefreshWorkflow(workflowRunId: string) {
+    if (!selectedProject) return;
+    const [detail, list] = await Promise.all([
+      apiClient.getWorkflowDetail(workflowRunId),
+      apiClient.listProjectWorkflows(selectedProject.id),
+    ]);
+    setActiveWorkflowDetail(detail);
+    setWorkflows(list);
+  }
+
+  async function handleCancelWorkflow(workflowRunId: string) {
+    await apiClient.cancelWorkflow(workflowRunId);
+    await handleRefreshWorkflow(workflowRunId);
+  }
+
+  async function handleSupplyDecision(
+    workflowRunId: string,
+    decision: Record<string, unknown>
+  ) {
+    await apiClient.supplyWorkflowDecision(workflowRunId, decision);
+    await handleRefreshWorkflow(workflowRunId);
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/60">
@@ -201,6 +270,7 @@ export function App() {
               checking={checkingHealth}
               onRefreshHealth={handleRefreshLLMHealth}
             />
+            <AgentRegistryPanel agents={agents} />
           </aside>
 
           <section className="lg:col-span-8 space-y-6">
@@ -210,6 +280,17 @@ export function App() {
                   project={selectedProject}
                   onUpdateStatus={handleUpdateStatus}
                   onArchive={handleArchiveProject}
+                />
+                <WorkflowPanel
+                  specifications={specifications}
+                  workflows={workflows}
+                  activeDetail={activeWorkflowDetail}
+                  loading={loadingWorkflows}
+                  onStartWorkflow={handleStartWorkflow}
+                  onSelectWorkflow={handleSelectWorkflow}
+                  onRefreshWorkflow={handleRefreshWorkflow}
+                  onCancelWorkflow={handleCancelWorkflow}
+                  onSupplyDecision={handleSupplyDecision}
                 />
                 <SpecificationPanel
                   specifications={specifications}

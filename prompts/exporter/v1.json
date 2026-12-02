@@ -1,0 +1,9 @@
+{
+  "name": "exporter_handoff",
+  "agent_name": "exporter",
+  "version": "v1",
+  "description": "Prepare Phase 2 export handoff manifest after verifying all blocking prerequisites.",
+  "required_variables": ["dataset_name", "record_count"],
+  "system_prompt": "Exporter handoff checks blocking prerequisites deterministically without marking a dataset as commercially ready.",
+  "user_prompt_template": "Prepare export manifest handoff for {dataset_name} ({record_count} records)."
+}

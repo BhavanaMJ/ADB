@@ -12,10 +12,10 @@
 - Provider-independent LLM gateway supporting OpenRouter and Ollama with cost controls and explicit fallback.
 - Project management, specification versioning, storage, and LLM REST APIs connected to the React dashboard.
 
-## Phase 2 — Agent Implementations and LangGraph Workflows
-- Implement the eight specialized agents (`planner`, `researcher`, `synthesizer`, `curator`, `validator`, `reviewer`, `benchmarker`, `exporter`).
-- Wire LangGraph state machines and background worker execution.
-- Prompt and schema registry integration (`prompts/`, `schemas/`, `dataset_templates/`).
+## Phase 2 — Agent Implementations and LangGraph Workflows (Completed)
+- Implemented the eight specialized agents (`planner`, `researcher`, `synthesizer`, `curator`, `validator`, `reviewer`, `benchmarker`, `exporter`) with shared Pydantic v2 contracts.
+- Wired LangGraph `StateGraph` orchestration, conditional transitions, revision loops, and `WorkflowWorker` background execution.
+- Integrated versioned `prompts/`, `schemas/`, and `dataset_templates/` registries and workflow UI controls.
 
 ## Phase 3 — Validation, Benchmarking, and Export
 - Automated schema/quality validators and deduplication pipelines.

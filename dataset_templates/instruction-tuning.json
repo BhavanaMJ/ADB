@@ -1,0 +1,16 @@
+{
+  "template_id": "instruction-tuning",
+  "version": "v1",
+  "name": "Instruction Tuning Template",
+  "dataset_type": "instruction-tuning",
+  "description": "Supervised fine-tuning instruction/response blueprint.",
+  "schema_id": "instruction-tuning",
+  "schema_version": "v1",
+  "default_taxonomy": {
+    "tasks": ["summarization", "extraction", "generation"]
+  },
+  "default_quality_requirements": {
+    "min_response_length": 2
+  },
+  "recommended_batch_size": 10
+}

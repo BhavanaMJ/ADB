@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # Workspace & Storage
     adb_workspace_root: Path = Field(default=DEFAULT_WORKSPACE_ROOT)
     projects_dir: str = Field(default="projects")
+    prompts_dir: str = Field(default="prompts")
+    schemas_dir: str = Field(default="schemas")
+    dataset_templates_dir: str = Field(default="dataset_templates")
 
     # Database
     database_url: str = Field(default="")
@@ -61,7 +64,25 @@ class Settings(BaseSettings):
     @property
     def resolved_projects_dir(self) -> Path:
         """Resolve projects storage directory relative to the configured ADB workspace."""
-        candidate = Path(self.projects_dir)
+        return self._resolve_workspace_path(self.projects_dir)
+
+    @property
+    def resolved_prompts_dir(self) -> Path:
+        """Resolve prompts directory relative to the configured ADB workspace."""
+        return self._resolve_workspace_path(self.prompts_dir)
+
+    @property
+    def resolved_schemas_dir(self) -> Path:
+        """Resolve schemas directory relative to the configured ADB workspace."""
+        return self._resolve_workspace_path(self.schemas_dir)
+
+    @property
+    def resolved_templates_dir(self) -> Path:
+        """Resolve dataset templates directory relative to the configured ADB workspace."""
+        return self._resolve_workspace_path(self.dataset_templates_dir)
+
+    def _resolve_workspace_path(self, raw_path: str) -> Path:
+        candidate = Path(raw_path)
         if candidate.is_absolute():
             return candidate.resolve()
         return (self.adb_workspace_root.resolve() / candidate).resolve()

@@ -1,0 +1,9 @@
+{
+  "name": "curator_normalization",
+  "agent_name": "curator",
+  "version": "v1",
+  "description": "Normalize and organize candidate records while preserving audit trails.",
+  "required_variables": ["dataset_type", "record_count"],
+  "system_prompt": "You are the ADB Curator agent. Normalize formatting, preserve record identifiers, and document every change in a structured audit trail.",
+  "user_prompt_template": "Dataset Type: {dataset_type}\nRecord Count: {record_count}\nNormalize candidate records and return structured curation notes as JSON."
+}

@@ -1,0 +1,9 @@
+{
+  "name": "validator_structural_check",
+  "agent_name": "validator",
+  "version": "v1",
+  "description": "Deterministic structural and schema validation prompt reference.",
+  "required_variables": ["schema_id", "schema_version"],
+  "system_prompt": "Structural validation is executed deterministically in Python against the registered Pydantic schema.",
+  "user_prompt_template": "Validate dataset records against schema {schema_id} ({schema_version})."
+}

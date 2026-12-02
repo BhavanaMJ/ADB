@@ -1,0 +1,107 @@
+# Phase 2 Completion Report — ADB (Autonomous Dataset Builder)
+
+**Date:** 2026-12-02  
+**Phase:** Phase 2 — Agent Implementations & LangGraph Orchestration  
+**Branch:** `feature/phase-2-agent-orchestration`  
+**Status:** Complete (all verification checks and live smoke tests passed)
+
+---
+
+## 1. Summary of Architecture Implemented
+
+Phase 2 transforms ADB into an agent-orchestrated dataset production system while preserving all Phase 1 database, storage, and LLM Gateway safeguards:
+- **Registries (`app/registries/`):** Versioned `PromptRegistry` (`prompts/`), `SchemaRegistry` (`schemas/`), and `TemplateRegistry` (`dataset_templates/`).
+- **Eight Canonical Agents (`app/agents/`):** Standardized `BaseAgent` / `AgentResult` contract using Phase 1 `ModelRouter` (no independent provider clients) with `PAID_API_ENABLED=false` and `OPENROUTER_FREE_ONLY=true`.
+- **LangGraph Orchestration (`app/workflows/`):** Typed `WorkflowGraphState` and compiled `StateGraph` with conditional transitions, bounded revision loops, clarification pauses, and cancellation support.
+- **Background Worker (`worker/runner.py`):** Async `WorkflowWorker` executing workflows outside the HTTP request lifecycle with duplicate-job protection and SQLite persistence.
+- **Workflow & Registry APIs (`app/api/workflows.py`):** Endpoints for agents, templates, schemas, workflow start/status/agents/cancel/decision.
+- **Frontend (`frontend/src/`):** Added `AgentRegistryPanel` and `WorkflowPanel` to the existing React dashboard.
+
+---
+
+## 2. The Eight Agents
+
+1. `planner` — Converts dataset specifications into structured plans; pauses with `needs_clarification` if critical details (`description`, `target_size`) are missing.
+2. `researcher` — Evaluates configured sources and documents provenance and licensing gaps without fabricating URLs or legal claims.
+3. `synthesizer` — Generates candidate dataset batches conforming to the active schema (`origin="synthetic"`).
+4. `curator` — Normalizes whitespace, assigns stable `record_id`s, flags exact duplicates, and logs an audit trail without deleting records.
+5. `validator` — Deterministically validates records against `SchemaRegistry` with record-level findings and summary counts.
+6. `reviewer` — Independently assesses quality, alignment, bias, and licensing concerns (`passed`, `passed_with_warnings`, `needs_revision`, `blocked`).
+7. `benchmarker` — Prepares Phase 2 evaluation handoff metadata; returns `unsupported` for Phase 3 benchmark methods without fabricating scores.
+8. `exporter` — Verifies blocking prerequisites and writes `07_packaging/export_handoff_manifest.json` (`commercial_ready=false`).
+
+---
+
+## 3. LangGraph Workflow Structure
+
+`START -> planner -> researcher -> synthesizer -> curator -> validator -> reviewer -> benchmarker -> exporter -> END`
+- Conditional transitions pause at `waiting_for_input` on `planner` clarification or `reviewer` blocking findings.
+- `validator` failures and `reviewer` `needs_revision` route back to `synthesizer` up to `max_revisions`, then pause in `waiting_for_input`.
+- Cancellation is checked at node entry and transitions cleanly to `cancelled`.
+
+---
+
+## 4. Background Worker Architecture
+
+`WorkflowWorker` runs an `asyncio.Queue` consumer task started/stopped in FastAPI `lifespan`, prevents duplicate job execution (`_active_ids` + DB active-workflow check), persists `AgentRun` and `WorkflowEvent` records via callbacks, and updates `WorkflowRun` status on completion or exception.
+
+---
+
+## 5. Database Models & Migrations Added
+
+- Models: `WorkflowRun` (`workflow_runs`), `AgentRun` (`agent_runs`), `WorkflowEvent` (`workflow_events`) with `WorkflowStatus` enum and `ON DELETE CASCADE` foreign keys.
+- Alembic Migration: `2272c9b78965_add_workflow_orchestration_tables.py` (upgraded from `4a5b40d98594`, downgraded `-1`, and re-upgraded cleanly).
+
+---
+
+## 6. New API Endpoints (`/api/v1`)
+
+- `GET /agents`, `GET /templates`, `GET /schemas`
+- `POST /projects/{project_id}/workflows` (`202 Accepted`), `GET /projects/{project_id}/workflows`
+- `GET /workflows/{workflow_run_id}`, `GET /workflows/{workflow_run_id}/agents`
+- `POST /workflows/{workflow_run_id}/cancel`, `POST /workflows/{workflow_run_id}/decision`
+
+---
+
+## 7. Frontend Changes
+
+Added `AgentRegistryPanel.tsx` and `WorkflowPanel.tsx` plus typed client methods in `src/api/client.ts` and `src/types/api.ts`, integrated into `src/App.tsx`.
+
+---
+
+## 8. Prompt / Schema / Template Registry Integration
+
+- `prompts/{agent_name}/v1.json` for all 8 agents.
+- `schemas/{qa-pairs,instruction-tuning,classification}.v1.json`.
+- `dataset_templates/{qa-pairs,instruction-tuning,classification}.json`.
+
+---
+
+## 9. Verification Results
+
+Executed `./scripts/verify.sh` — all 6 stages passed:
+- `ruff check app worker tests`: `All checks passed!`
+- `mypy app worker` (strict): `Success: no issues found in 78 source files`
+- `pytest -v`: **35 passed** in 1.93s
+- `npm run lint` (`eslint .`): Passed (0 errors)
+- `npm test` (`vitest run`): `Test Files 1 passed (1)`, `Tests 3 passed (3)`
+- `npm run build` (`tsc -b && vite build`): `built in 450ms`
+
+---
+
+## 10. Live Smoke-Test Results
+
+Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upgraded with `alembic upgrade head`:
+- `GET /api/v1/agents` -> all 8 canonical agents
+- `GET /api/v1/templates` & `/schemas` -> `['classification', 'instruction-tuning', 'qa-pairs']`
+- `POST /api/v1/projects/{id}/workflows` (`202`) -> `planner` paused at `waiting_for_input` due to missing `target_size`
+- `POST /api/v1/workflows/{id}/cancel` (`200`) -> `cancelled`
+- Frontend `http://127.0.0.1:5173/` -> `HTTP 200`
+
+---
+
+## 11. Known Limitations & Deferred Phase 3 Work
+
+- Full validation/deduplication engine, benchmarking execution/dashboards, dataset card generation, and JSONL/Parquet/Hugging Face export pipelines are deferred to Phase 3.
+- `WorkflowWorker` uses in-process `asyncio.Queue` and `MemorySaver` checkpointer; multi-process distributed worker queues and persistent LangGraph SQLite checkpointers can be added in Phase 3+.
+- `UsageTracker` remains in-memory; `PAID_API_ENABLED` remains `false` by default.

@@ -135,13 +135,21 @@ def test_alembic_migrations_on_fresh_database(tmp_path: Path) -> None:
         "projects",
         "dataset_specifications",
         "model_configurations",
+        "workflow_runs",
+        "agent_runs",
+        "workflow_events",
         "alembic_version",
     }
     assert expected_tables <= tables
 
     command.downgrade(alembic_cfg, "-1")
     tables_after_down = set(inspect(engine).get_table_names())
-    assert "projects" not in tables_after_down
+    assert "workflow_runs" not in tables_after_down
+    assert "projects" in tables_after_down
+
+    command.downgrade(alembic_cfg, "base")
+    tables_after_base = set(inspect(engine).get_table_names())
+    assert "projects" not in tables_after_base
 
     command.upgrade(alembic_cfg, "head")
     tables_after_reup = set(inspect(engine).get_table_names())

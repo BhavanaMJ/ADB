@@ -1,0 +1,17 @@
+{
+  "template_id": "qa-pairs",
+  "version": "v1",
+  "name": "Question-Answer Pairs Template",
+  "dataset_type": "qa-pairs",
+  "description": "Structured Q&A dataset blueprint with category taxonomy and provenance tracking.",
+  "schema_id": "qa-pairs",
+  "schema_version": "v1",
+  "default_taxonomy": {
+    "categories": ["general", "reasoning", "factual"]
+  },
+  "default_quality_requirements": {
+    "min_answer_length": 2,
+    "allow_duplicates": false
+  },
+  "recommended_batch_size": 10
+}

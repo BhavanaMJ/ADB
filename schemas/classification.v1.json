@@ -1,0 +1,36 @@
+{
+  "schema_id": "classification",
+  "version": "v1",
+  "title": "Text Classification Schema",
+  "description": "Labeled text classification dataset schema.",
+  "fields": [
+    {
+      "name": "record_id",
+      "field_type": "string",
+      "required": true,
+      "description": "Stable unique record identifier",
+      "min_length": 1
+    },
+    {
+      "name": "text",
+      "field_type": "string",
+      "required": true,
+      "description": "Input text to classify",
+      "min_length": 3
+    },
+    {
+      "name": "label",
+      "field_type": "string",
+      "required": true,
+      "description": "Assigned class label",
+      "min_length": 1
+    },
+    {
+      "name": "origin",
+      "field_type": "string",
+      "required": true,
+      "description": "Record provenance classification",
+      "allowed_values": ["synthetic", "sourced", "transformed"]
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import type {
+  AgentDescriptor,
   DatasetSpecCreateInput,
   DatasetSpecification,
   LLMProviderSummary,
@@ -9,6 +10,8 @@ import type {
   ProjectStorage,
   ProviderHealth,
   SystemHealth,
+  WorkflowRun,
+  WorkflowRunDetail,
 } from "../types/api";
 
 const API_BASE_URL =
@@ -104,6 +107,44 @@ export const apiClient = {
   checkLLMHealth(): Promise<{ providers: ProviderHealth[] }> {
     return request<{ providers: ProviderHealth[] }>("/api/v1/llm/health", {
       method: "POST",
+    });
+  },
+
+  listAgents(): Promise<AgentDescriptor[]> {
+    return request<AgentDescriptor[]>("/api/v1/agents");
+  },
+
+  listProjectWorkflows(projectId: string): Promise<WorkflowRun[]> {
+    return request<WorkflowRun[]>(`/api/v1/projects/${projectId}/workflows`);
+  },
+
+  startWorkflow(
+    projectId: string,
+    specificationId: string
+  ): Promise<WorkflowRun> {
+    return request<WorkflowRun>(`/api/v1/projects/${projectId}/workflows`, {
+      method: "POST",
+      body: JSON.stringify({ specification_id: specificationId }),
+    });
+  },
+
+  getWorkflowDetail(workflowRunId: string): Promise<WorkflowRunDetail> {
+    return request<WorkflowRunDetail>(`/api/v1/workflows/${workflowRunId}`);
+  },
+
+  cancelWorkflow(workflowRunId: string): Promise<WorkflowRun> {
+    return request<WorkflowRun>(`/api/v1/workflows/${workflowRunId}/cancel`, {
+      method: "POST",
+    });
+  },
+
+  supplyWorkflowDecision(
+    workflowRunId: string,
+    decision: Record<string, unknown>
+  ): Promise<WorkflowRun> {
+    return request<WorkflowRun>(`/api/v1/workflows/${workflowRunId}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
     });
   },
 };

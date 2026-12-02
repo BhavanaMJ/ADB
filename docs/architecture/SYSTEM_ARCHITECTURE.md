@@ -33,7 +33,8 @@ ADB (Autonomous Dataset Builder) is built as a **local-first**, modular, multi-a
 - **`app/core/`**: Environment-backed configuration (`pydantic-settings`) and structured logging.
 - **`app/database/`**: SQLAlchemy models, session management, and Alembic migrations (Phase 1+).
 - **`app/llm/`**: Provider-agnostic LLM abstraction supporting OpenRouter and Ollama without hardcoded model names (Phase 1+).
-- **`app/workflows/`**: LangGraph state graphs orchestrating multi-agent pipelines (Phase 1+).
+- **`app/registries/`**: Centralized Prompt (`prompts/`), Schema (`schemas/`), and Dataset Template (`dataset_templates/`) registries (Phase 2).
+- **`app/workflows/`**: LangGraph state graphs orchestrating multi-agent pipelines (Phase 2).
 - **`app/agents/`**: Eight specialized agent packages (Phase 1+):
   1. `planner` — Dataset specification, task decomposition, and schema planning.
   2. `researcher` — Domain grounding, reference gathering, and seed extraction.

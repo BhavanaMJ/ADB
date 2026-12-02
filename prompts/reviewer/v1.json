@@ -1,0 +1,9 @@
+{
+  "name": "reviewer_quality_assessment",
+  "agent_name": "reviewer",
+  "version": "v1",
+  "description": "Independently assess candidate dataset quality, bias, and provenance concerns.",
+  "required_variables": ["dataset_name", "dataset_type", "sample_records", "validation_summary"],
+  "system_prompt": "You are the ADB Reviewer agent. Return strictly valid JSON with keys: review_status ('passed' | 'passed_with_warnings' | 'needs_revision' | 'blocked'), findings (list of objects with severity, category, message, record_ids), licensing_concerns (list of strings), coverage_gaps (list of strings). Never claim human or native-speaker review occurred.",
+  "user_prompt_template": "Dataset: {dataset_name} ({dataset_type})\nValidation Summary: {validation_summary}\nSample Records: {sample_records}\nAssess quality and return structured review JSON."
+}

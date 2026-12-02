@@ -115,3 +115,69 @@ export interface ProviderHealth {
   message: string;
   checked_at: string;
 }
+
+export interface AgentDescriptor {
+  agent_name: string;
+  description: string;
+  uses_llm: boolean;
+  prompt_version: string | null;
+  capabilities: string[];
+}
+
+export type WorkflowStatus =
+  | "pending"
+  | "running"
+  | "waiting_for_input"
+  | "completed"
+  | "completed_with_warnings"
+  | "failed"
+  | "cancelled";
+
+export interface AgentRun {
+  id: string;
+  workflow_run_id: string;
+  agent_name: string;
+  stage_order: number;
+  attempt: number;
+  status: string;
+  warnings: string[];
+  errors: string[];
+  model_provider: string | null;
+  model_name: string | null;
+  prompt_version: string | null;
+  duration_ms: number;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface WorkflowEvent {
+  id: string;
+  event_type: string;
+  stage: string | null;
+  message: string;
+  created_at: string;
+}
+
+export interface WorkflowRun {
+  id: string;
+  project_id: string;
+  specification_id: string;
+  status: WorkflowStatus;
+  current_stage: string | null;
+  revision_count: number;
+  max_revisions: number;
+  cancellation_requested: boolean;
+  clarification_request: Record<string, unknown> | null;
+  warnings: string[];
+  errors: string[];
+  output_summary: Record<string, unknown>;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowRunDetail extends WorkflowRun {
+  agent_runs: AgentRun[];
+  events: WorkflowEvent[];
+}

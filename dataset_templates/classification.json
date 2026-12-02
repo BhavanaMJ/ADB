@@ -1,0 +1,16 @@
+{
+  "template_id": "classification",
+  "version": "v1",
+  "name": "Text Classification Template",
+  "dataset_type": "classification",
+  "description": "Single-label text classification dataset blueprint.",
+  "schema_id": "classification",
+  "schema_version": "v1",
+  "default_taxonomy": {
+    "labels": ["positive", "neutral", "negative"]
+  },
+  "default_quality_requirements": {
+    "balanced_classes": true
+  },
+  "recommended_batch_size": 20
+}

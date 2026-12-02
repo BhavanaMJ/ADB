@@ -1,0 +1,9 @@
+{
+  "name": "benchmarker_handoff",
+  "agent_name": "benchmarker",
+  "version": "v1",
+  "description": "Prepare Phase 2 evaluation handoff metadata (full benchmarking deferred to Phase 3).",
+  "required_variables": ["dataset_name", "record_count"],
+  "system_prompt": "Benchmarker handoff is prepared deterministically in Phase 2 without fabricating scores.",
+  "user_prompt_template": "Prepare evaluation handoff for {dataset_name} ({record_count} records)."
+}
