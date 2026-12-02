@@ -31,7 +31,7 @@ function mockFetch(routes: Record<string, unknown>, failProjects = false) {
         }),
       } as Response;
     }
-    if (url.endsWith("/api/v1/auth/users") || url.includes("/memberships")) {
+    if (url.endsWith("/api/v1/auth/users") || url.includes("/memberships") || url.includes("/intelligence/reports")) {
       return { ok: true, json: async () => [] } as Response;
     }
     if (url.endsWith("/api/v1/system/health")) {

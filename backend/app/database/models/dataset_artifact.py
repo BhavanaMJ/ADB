@@ -17,6 +17,7 @@ class ArtifactType(str, Enum):
     GENERATION = "generation"
     QUALITY = "quality"
     BENCHMARK = "benchmark"
+    INTELLIGENCE = "intelligence"
     PACKAGING = "packaging"
     CHATGPT_REVIEW = "chatgpt_review"
     RELEASE = "release"

@@ -10,6 +10,7 @@ import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
 import { CreateProjectForm } from "./components/CreateProjectForm";
 import { ExportDashboardPanel } from "./components/ExportDashboardPanel";
 import { GovernancePanel } from "./components/GovernancePanel";
+import { IntelligencePanel } from "./components/IntelligencePanel";
 import { ProjectDetails } from "./components/ProjectDetails";
 import { ProjectList } from "./components/ProjectList";
 import { ProviderStatusPanel } from "./components/ProviderStatusPanel";
@@ -514,6 +515,11 @@ export function App() {
                 <GovernancePanel
                   projectId={selectedProject.id}
                   workflows={workflows}
+                  activeWorkflowId={activeWorkflowDetail?.id ?? null}
+                />
+                <IntelligencePanel
+                  projectId={selectedProject.id}
+                  specifications={specifications}
                   activeWorkflowId={activeWorkflowDetail?.id ?? null}
                 />
                 <ArtifactExplorerPanel

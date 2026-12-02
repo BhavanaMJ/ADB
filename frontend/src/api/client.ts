@@ -2,8 +2,11 @@ import type {
   AgentDescriptor,
   ChatGPTReviewResult,
   DatasetArtifact,
+  DatasetIntelligenceReport,
   DatasetSpecCreateInput,
   DatasetSpecification,
+  RegenerationOutcome,
+  SpecDiagnosticReport,
   ImportedReviewEnvelope,
   LLMProviderSummary,
   PaginatedProjects,
@@ -575,6 +578,67 @@ export const apiClient = {
       `/api/v1/projects/${projectId}/memberships/${userId}`,
       {
         method: "DELETE",
+      }
+    );
+  },
+
+  runSpecDiagnostics(
+    projectId: string,
+    specificationId: string
+  ): Promise<SpecDiagnosticReport> {
+    return request<SpecDiagnosticReport>(
+      `/api/v1/projects/${projectId}/intelligence/spec-diagnostics`,
+      {
+        method: "POST",
+        body: JSON.stringify({ specification_id: specificationId }),
+      }
+    );
+  },
+
+  analyzeDatasetIntelligence(
+    projectId: string,
+    payload: {
+      specification_id: string;
+      workflow_run_id?: string;
+      dataset_artifact_id?: string;
+      near_duplicate_enabled?: boolean;
+      near_duplicate_threshold?: number;
+    }
+  ): Promise<DatasetIntelligenceReport> {
+    return request<DatasetIntelligenceReport>(
+      `/api/v1/projects/${projectId}/intelligence/analyze`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  listIntelligenceReports(
+    projectId: string
+  ): Promise<DatasetIntelligenceReport[]> {
+    return request<DatasetIntelligenceReport[]>(
+      `/api/v1/projects/${projectId}/intelligence/reports`
+    );
+  },
+
+  regenerateDeficientRecords(
+    projectId: string,
+    payload: {
+      specification_id: string;
+      workflow_run_id?: string;
+      dataset_artifact_id?: string;
+      target_categories: string[];
+      reason: string;
+      records_per_category?: number;
+      max_attempts?: number;
+    }
+  ): Promise<RegenerationOutcome> {
+    return request<RegenerationOutcome>(
+      `/api/v1/projects/${projectId}/intelligence/regenerate`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
       }
     );
   },

@@ -772,3 +772,164 @@ export interface ProjectMembership {
   role: ProjectRole;
   created_at: string;
 }
+
+export type ModalityScope = "text" | "tabular";
+export type DiagnosticSeverity = "error" | "warning" | "info";
+
+export interface IntelligenceFinding {
+  finding_id: string;
+  category: string;
+  severity: DiagnosticSeverity;
+  title: string;
+  description: string;
+  evidence: Record<string, unknown>;
+  affected_count: number;
+  recommended_action: string;
+  measurement_type: "measured" | "heuristic";
+}
+
+export interface SpecDiagnosticReport {
+  specification_id: string;
+  dataset_name: string;
+  dataset_type: string;
+  modality: ModalityScope;
+  valid_for_generation: boolean;
+  error_count: number;
+  warning_count: number;
+  info_count: number;
+  findings: IntelligenceFinding[];
+  recommendations: string[];
+  analyzed_at: string;
+}
+
+export interface TextIntelligenceSummary {
+  record_count: number;
+  text_fields: string[];
+  label_field: string | null;
+  exact_duplicate_count: number;
+  normalized_duplicate_count: number;
+  near_duplicate_count: number;
+  semantic_similarity_checked: boolean;
+  semantic_near_duplicate_count: number | null;
+  class_distribution: Record<string, number>;
+  imbalance_ratio: number | null;
+  vocabulary_size: number;
+  type_token_ratio: number;
+  repeated_template_count: number;
+  length_anomalies_count: number;
+  malformed_or_contradictory_count: number;
+  edge_case_counts: Record<string, number>;
+  min_char_length: number | null;
+  max_char_length: number | null;
+  avg_char_length: number | null;
+}
+
+export interface NumericColumnStats {
+  column: string;
+  count: number;
+  null_count: number;
+  min_value: number | null;
+  max_value: number | null;
+  mean_value: number | null;
+  std_value: number | null;
+  q1: number | null;
+  q3: number | null;
+  iqr_outlier_count: number;
+  range_violation_count: number;
+}
+
+export interface TabularIntelligenceSummary {
+  row_count: number;
+  column_count: number;
+  columns: string[];
+  schema_mismatch_count: number;
+  null_counts_by_column: Record<string, number>;
+  null_rates_by_column: Record<string, number>;
+  type_violation_counts: Record<string, number>;
+  duplicate_row_count: number;
+  duplicate_key_count: number;
+  key_column: string | null;
+  categorical_distributions: Record<string, Record<string, number>>;
+  numeric_stats: NumericColumnStats[];
+  constant_columns: string[];
+  low_information_columns: string[];
+  high_correlation_pairs: Array<Record<string, unknown>>;
+  cross_column_violation_count: number;
+  leakage_indicator_count: number;
+}
+
+export interface CategoryCoverageItem {
+  name: string;
+  expected_count: number | null;
+  expected_ratio: number | null;
+  observed_count: number;
+  observed_ratio: number;
+  status: "missing" | "underrepresented" | "balanced" | "overrepresented" | "unexpected";
+}
+
+export interface CoverageAnalysis {
+  target_size: number | null;
+  observed_size: number;
+  size_completion_ratio: number | null;
+  expected_categories: string[];
+  missing_categories: string[];
+  underrepresented_categories: string[];
+  overrepresented_categories: string[];
+  missing_attributes: string[];
+  category_breakdown: CategoryCoverageItem[];
+  measured_coverage_ratio: number | null;
+  heuristic_edge_case_coverage: Record<string, number>;
+}
+
+export interface RegenerationAttemptRecord {
+  attempt: number;
+  target_categories: string[];
+  generated_count: number;
+  validated_accepted_count: number;
+  rejected_count: number;
+  status: "succeeded" | "partial" | "failed";
+  error: string | null;
+}
+
+export interface RegenerationOutcome {
+  regeneration_id: string;
+  reason: string;
+  target_categories: string[];
+  max_attempts: number;
+  attempts_executed: number;
+  existing_accepted_preserved: number;
+  newly_accepted_count: number;
+  total_rejected_count: number;
+  resulting_record_count: number;
+  output_artifact_id: string | null;
+  output_artifact_version: number | null;
+  status: "succeeded" | "partial" | "failed";
+  attempts: RegenerationAttemptRecord[];
+  executed_at: string;
+}
+
+export interface DatasetIntelligenceReport {
+  report_id: string;
+  report_version: number;
+  project_id: string;
+  specification_id: string;
+  workflow_run_id: string | null;
+  dataset_artifact_id: string | null;
+  modality: ModalityScope;
+  dataset_name: string;
+  dataset_type: string;
+  record_count: number;
+  schema_summary: Record<string, unknown>;
+  findings: IntelligenceFinding[];
+  findings_by_severity: Record<string, number>;
+  duplicate_summary: Record<string, unknown>;
+  coverage_analysis: CoverageAnalysis;
+  text_summary: TextIntelligenceSummary | null;
+  tabular_summary: TabularIntelligenceSummary | null;
+  regeneration_outcomes: RegenerationOutcome[];
+  recommendations: string[];
+  limitations: string[];
+  checks_not_performed: string[];
+  deterministic_fingerprint: string;
+  generated_at: string;
+}
