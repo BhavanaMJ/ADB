@@ -22,6 +22,10 @@ from app.agents.researcher.agent import ResearcherAgent, ResearcherInput
 from app.agents.reviewer.agent import ReviewerAgent, ReviewerInput
 from app.agents.synthesizer.agent import SynthesizerAgent, SynthesizerInput
 from app.agents.validator.agent import ValidatorAgent, ValidatorInput
+from app.benchmarking import SplitConfig
+from app.core.config import get_settings
+from app.exporting import ExportFormat
+from app.validators import DeduplicationConfig
 from app.workflows.state import WorkflowGraphState
 
 AgentCallback = Callable[[AgentResult[Any], int, int], None]
@@ -271,11 +275,23 @@ def build_dataset_workflow_graph(
         if _is_cancelled(state, check_cancel):
             return {"status": "cancelled", "current_stage": AgentName.CURATOR.value}
 
+        settings = get_settings()
+        dedup_cfg = DeduplicationConfig(
+            enabled=settings.deduplication_enabled,
+            near_duplicate_enabled=settings.near_duplicate_enabled,
+            near_duplicate_threshold=settings.near_duplicate_threshold,
+        )
         res = await _run_with_retry(
             curator,
             CuratorInput(
                 dataset_type=state["dataset_type"],
                 records=list(state.get("candidate_records") or []),
+                project_slug=state.get("project_slug"),
+                project_id=state.get("project_id", "standalone"),
+                workflow_id=state.get("workflow_run_id", "standalone"),
+                dataset_name=state.get("dataset_name", "dataset"),
+                quarantine_duplicates=True,
+                deduplication_config=dedup_cfg,
             ),
             4,
             0,
@@ -298,6 +314,11 @@ def build_dataset_workflow_graph(
             "status": "running",
             "current_stage": AgentName.CURATOR.value,
             "curated_records": res.output.curated_records,
+            "deduplication_result": {
+                "metrics": res.output.deduplication_summary,
+                "artifact_paths": res.output.artifact_paths,
+                "duplicate_record_ids": res.output.duplicate_record_ids,
+            },
             "warnings": warnings,
             "errors": errors,
             "transitions": _record_transition(
@@ -315,6 +336,10 @@ def build_dataset_workflow_graph(
                 schema_id=state.get("schema_id") or state["dataset_type"],
                 schema_version=state.get("schema_version", "v1"),
                 records=list(state.get("curated_records") or []),
+                workflow_id=state.get("workflow_run_id", "standalone"),
+                project_id=state.get("project_id", "standalone"),
+                project_slug=state.get("project_slug"),
+                dataset_name=state.get("dataset_name", "dataset"),
             ),
             5,
             0,
@@ -483,12 +508,23 @@ def build_dataset_workflow_graph(
             return {"status": "cancelled", "current_stage": AgentName.BENCHMARKER.value}
 
         records = list(state.get("curated_records") or [])
+        val_res = state.get("validation_result") or {}
+        raw_split_cfg = state.get("split_config")
+        split_cfg = SplitConfig.model_validate(raw_split_cfg) if raw_split_cfg else None
         res = await _run_with_retry(
             benchmarker,
             BenchmarkerInput(
                 dataset_name=state["dataset_name"],
                 dataset_type=state["dataset_type"],
                 record_count=len(records),
+                records=records,
+                schema_id=state.get("schema_id") or state["dataset_type"],
+                schema_version=state.get("schema_version", "v1"),
+                valid_record_count=val_res.get("valid_count"),
+                workflow_id=state.get("workflow_run_id", "standalone"),
+                project_id=state.get("project_id", "standalone"),
+                project_slug=state.get("project_slug"),
+                split_config=split_cfg,
             ),
             7,
             0,
@@ -503,7 +539,7 @@ def build_dataset_workflow_graph(
             "warnings": warnings,
             "errors": errors,
             "transitions": _record_transition(
-                state, AgentName.BENCHMARKER.value, AgentName.EXPORTER.value, "benchmark_handoff"
+                state, AgentName.BENCHMARKER.value, AgentName.EXPORTER.value, "benchmark_complete"
             ),
         }
 
@@ -513,7 +549,11 @@ def build_dataset_workflow_graph(
 
         records = list(state.get("curated_records") or [])
         val_res = state.get("validation_result") or {}
+        dedup_res = state.get("deduplication_result") or {}
         rev_res = state.get("review_result") or {}
+        bench_res = state.get("benchmark_result") or {}
+        raw_formats = state.get("export_formats")
+        formats = [ExportFormat(f) for f in raw_formats] if raw_formats else None
 
         res = await _run_with_retry(
             exporter,
@@ -525,6 +565,28 @@ def build_dataset_workflow_graph(
                 record_count=len(records),
                 validation_passed=bool(val_res.get("passed", False)),
                 review_status=str(rev_res.get("review_status", "blocked")),
+                project_id=state.get("project_id", "standalone"),
+                workflow_id=state.get("workflow_run_id", "standalone"),
+                dataset_type=state["dataset_type"],
+                description=state.get("description", ""),
+                records=records,
+                formats=formats,
+                splits=bench_res.get("splits") or None,
+                validation_summary={
+                    "status": val_res.get("status"),
+                    "total_records": val_res.get("total_records"),
+                    "valid_count": val_res.get("valid_count"),
+                    "invalid_count": val_res.get("invalid_count"),
+                    "warning_count": val_res.get("warning_count"),
+                },
+                deduplication_summary=dedup_res.get("metrics"),
+                benchmark_summary={
+                    "record_count": bench_res.get("record_count"),
+                    "quality_metrics": bench_res.get("quality_metrics"),
+                },
+                split_summary=bench_res.get("split_summary"),
+                provenance_summary=val_res.get("provenance_summary"),
+                configured_sources=list(state.get("configured_sources") or []),
             ),
             8,
             0,

@@ -56,6 +56,17 @@ class Settings(BaseSettings):
     llm_request_timeout: float = Field(default=30.0, gt=0.0)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
 
+    # Phase 3: Validation, Deduplication, Benchmarking & Export
+    deduplication_enabled: bool = Field(default=True)
+    near_duplicate_enabled: bool = Field(default=False)
+    near_duplicate_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    default_train_ratio: float = Field(default=0.8, gt=0.0, lt=1.0)
+    default_val_ratio: float = Field(default=0.1, ge=0.0, lt=1.0)
+    default_test_ratio: float = Field(default=0.1, ge=0.0, lt=1.0)
+    default_random_seed: int = Field(default=42, ge=0)
+    max_export_size_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
+    max_review_package_size_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return parsed list of allowed CORS origins."""

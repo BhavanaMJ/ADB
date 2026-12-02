@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.artifacts import router as artifacts_router
 from app.api.health import router as health_router
 from app.api.llm import router as llm_router
 from app.api.projects import router as projects_router
@@ -54,6 +55,7 @@ def create_app(*, worker: WorkflowWorker | None = None) -> FastAPI:
     application.include_router(projects_router, prefix="/api/v1")
     application.include_router(llm_router, prefix="/api/v1")
     application.include_router(workflows_router, prefix="/api/v1")
+    application.include_router(artifacts_router, prefix="/api/v1")
     return application
 
 

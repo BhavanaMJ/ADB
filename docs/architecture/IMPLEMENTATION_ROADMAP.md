@@ -17,10 +17,11 @@
 - Wired LangGraph `StateGraph` orchestration, conditional transitions, revision loops, and `WorkflowWorker` background execution.
 - Integrated versioned `prompts/`, `schemas/`, and `dataset_templates/` registries and workflow UI controls.
 
-## Phase 3 — Validation, Benchmarking, and Export
-- Automated schema/quality validators and deduplication pipelines.
-- Benchmarking and evaluation dashboards in the React UI.
-- Dataset card generation and export formats (JSONL, Parquet, Hugging Face-compatible).
+## Phase 3 — Validation, Benchmarking, and Export (Completed)
+- Automated deterministic schema/quality validation (`app/validators/`) and non-destructive deduplication pipelines.
+- Deterministic dataset profiling, transparent quality metrics, optional reproducible splits, and leakage detection (`app/benchmarking/`).
+- Dataset card generation (`07_packaging/README.md`), JSONL/Parquet/Hugging Face exports, export manifests, and ChatGPT QA review packages (`app/exporting/`).
+- `DatasetArtifact` persistence (`425dc59641eb`), artifact/quality/benchmark/export APIs, and React Phase 3 dashboards.
 
 ## Phase 4 — Production Hardening & Cloud Readiness
 - Optional PostgreSQL and object-storage adapters.

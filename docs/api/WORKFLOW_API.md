@@ -14,3 +14,12 @@ Base URL: `http://127.0.0.1:8000/api/v1`
 - `GET /workflows/{workflow_run_id}/agents` — Retrieve per-agent execution records.
 - `POST /workflows/{workflow_run_id}/cancel` — Request cancellation (`409` if already terminal).
 - `POST /workflows/{workflow_run_id}/decision` — Supply clarification/human decision for a `waiting_for_input` workflow and re-enqueue (`409` if not waiting).
+
+## Artifacts, Quality, Benchmark, Exports & Review (Phase 3)
+- `GET /projects/{project_id}/artifacts` — List all tracked `DatasetArtifact` records for a project.
+- `GET /artifacts/{artifact_id}` — Retrieve metadata for a single artifact.
+- `GET /artifacts/{artifact_id}/download` — Safely download an artifact (`403` for restricted `.db`/`.sqlite`/`.env`/secret paths).
+- `GET /workflows/{workflow_run_id}/quality` — Retrieve `validation_report.json` and `deduplication_report.json`.
+- `GET /workflows/{workflow_run_id}/benchmark` — Retrieve `benchmark_report.json` and `dataset_profile.json`.
+- `GET /workflows/{workflow_run_id}/exports` — Retrieve `export_manifest.json`, review status, review history, and workflow artifacts.
+- `POST /workflows/{workflow_run_id}/review-result` — Validate (`review_performed=true` + exact ZIP SHA-256) and import `CHATGPT_REVIEW_RESULT.json` (`409` if workflow not completed; `422` on invalid payload or checksum mismatch).

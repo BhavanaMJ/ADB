@@ -2,7 +2,7 @@
 
 **ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
 
-> **Current Status:** Phase 2 — Agent Implementations, LangGraph Orchestration & Background Worker.
+> **Current Status:** Phase 3 — Validation, Deduplication, Benchmarking, Dataset Cards & Export Engine.
 
 ## Architecture Overview
 
@@ -74,7 +74,14 @@ cp .env.example .env
 - [Agent Catalog](docs/agents/AGENT_CATALOG.md)
 - [LangGraph Workflows](docs/workflows/LANGGRAPH_WORKFLOWS.md)
 - [Worker Architecture](docs/workflows/WORKER_ARCHITECTURE.md)
+- [Validation Engine](docs/validation/VALIDATION_ENGINE.md)
+- [Deduplication Pipeline](docs/validation/DEDUPLICATION.md)
+- [Benchmark Engine](docs/benchmarking/BENCHMARK_ENGINE.md)
+- [Export Formats](docs/exporting/EXPORT_FORMATS.md)
+- [Dataset Cards](docs/exporting/DATASET_CARDS.md)
+- [ChatGPT Review Package](docs/exporting/CHATGPT_REVIEW_PACKAGE.md)
 - [Phase 0 Completion Report](docs/reports/PHASE_0_COMPLETION_REPORT.md)
 - [Phase 1 Completion Report](docs/reports/PHASE_1_COMPLETION_REPORT.md)
 - [Phase 2 Completion Report](docs/reports/PHASE_2_COMPLETION_REPORT.md)
+- [Phase 3 Completion Report](docs/reports/PHASE_3_COMPLETION_REPORT.md)
 

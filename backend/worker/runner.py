@@ -30,6 +30,7 @@ from app.database.repositories import WorkflowRepository
 from app.database.session import get_session_factory
 from app.llm import ModelRouter, get_model_router
 from app.registries import PromptRegistry, SchemaRegistry, TemplateRegistry
+from app.services.artifact_service import ArtifactService
 from app.storage import LocalStorage, StorageService
 from app.workflows import WorkflowGraphState, build_dataset_workflow_graph
 
@@ -1026,6 +1027,9 @@ class WorkflowWorker:
             WorkflowStatus.CANCELLED,
         )
 
+        bench_summary = dict(final_state.get("benchmark_result") or {})
+        bench_summary.pop("splits", None)
+
         with self._session_factory() as fin_db:
             fin_repo = WorkflowRepository(fin_db)
             updated = fin_repo.complete_owned_workflow(
@@ -1041,8 +1045,10 @@ class WorkflowWorker:
                     "schema_id": final_state.get("schema_id"),
                     "schema_version": final_state.get("schema_version"),
                     "curated_count": len(final_state.get("curated_records") or []),
+                    "deduplication_result": final_state.get("deduplication_result"),
+                    "validation_result": final_state.get("validation_result"),
                     "export_result": final_state.get("export_result"),
-                    "benchmark_result": final_state.get("benchmark_result"),
+                    "benchmark_result": bench_summary or None,
                 },
                 completed_at=datetime.now(timezone.utc) if is_terminal else None,
             )
@@ -1054,6 +1060,22 @@ class WorkflowWorker:
                     message=f"Workflow reached status={mapped_status.value}",
                 )
                 fin_db.commit()
+                if context.storage_service is not None:
+                    fin_project = fin_db.get(Project, run.project_id)
+                    if fin_project is not None:
+                        ArtifactService(fin_db, context.storage_service).sync_workflow_artifacts(
+                            project_id=fin_project.id,
+                            project_slug=fin_project.slug,
+                            workflow_run_id=workflow_run_id,
+                            validation_summary=final_state.get("validation_result"),
+                            deduplication_summary=(
+                                final_state.get("deduplication_result") or {}
+                            ).get("metrics"),
+                            benchmark_summary={
+                                "total_records": len(final_state.get("curated_records") or [])
+                            },
+                            export_summary=final_state.get("export_result"),
+                        )
             else:
                 logger.warning(
                     "Skipped final update for workflow_run_id=%s: ownership lost by worker_id=%s",

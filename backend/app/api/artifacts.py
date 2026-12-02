@@ -1,0 +1,237 @@
+"""REST API endpoints for dataset artifacts, quality/benchmark/export reports, and review."""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import Session
+
+from app.database.models import ArtifactType, WorkflowStatus
+from app.database.repositories import WorkflowRepository
+from app.database.session import get_db
+from app.exporting import ChatGPTReviewResult, ReviewPackageError
+from app.services.artifact_service import (
+    ArtifactNotFoundError,
+    ArtifactSecurityError,
+    ArtifactService,
+)
+from app.storage import StorageService, get_storage_service
+
+router = APIRouter(tags=["artifacts"])
+
+
+class DatasetArtifactResponse(BaseModel):
+    """Serialized DatasetArtifact metadata (never exposes raw absolute paths)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    workflow_run_id: uuid.UUID
+    artifact_type: ArtifactType
+    artifact_format: str
+    relative_path: str
+    filename: str
+    mime_type: str
+    file_size: int
+    sha256_checksum: str
+    record_count: int | None
+    summary_metadata: dict[str, Any]
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkflowQualityResponse(BaseModel):
+    """Validation and deduplication report payload for a workflow run."""
+
+    workflow_run_id: str
+    project_id: str
+    status: str
+    validation_report: dict[str, Any] | None = None
+    deduplication_report: dict[str, Any] | None = None
+
+
+class WorkflowBenchmarkResponse(BaseModel):
+    """Benchmark and dataset profile payload for a workflow run."""
+
+    workflow_run_id: str
+    project_id: str
+    status: str
+    benchmark_report: dict[str, Any] | None = None
+    dataset_profile: dict[str, Any] | None = None
+
+
+class WorkflowExportsResponse(BaseModel):
+    """Export manifest, review status, and artifact list for a workflow run."""
+
+    workflow_run_id: str
+    project_id: str
+    status: str
+    export_manifest: dict[str, Any] | None = None
+    review_package_exists: bool
+    review_package_checksum: str | None = None
+    review_state: str
+    latest_review_result: dict[str, Any] | None = None
+    review_history: list[dict[str, Any]] = Field(default_factory=list)
+    artifacts: list[DatasetArtifactResponse] = Field(default_factory=list)
+
+
+def get_artifact_service(
+    db: Session = Depends(get_db),
+    storage: StorageService = Depends(get_storage_service),
+) -> ArtifactService:
+    """FastAPI dependency constructing ArtifactService."""
+    return ArtifactService(db=db, storage=storage)
+
+
+@router.get(
+    "/projects/{project_id}/artifacts",
+    response_model=list[DatasetArtifactResponse],
+    summary="List all tracked artifacts for a project",
+)
+def list_project_artifacts(
+    project_id: uuid.UUID,
+    service: ArtifactService = Depends(get_artifact_service),
+) -> list[DatasetArtifactResponse]:
+    """Return all DatasetArtifact records belonging to a project."""
+    try:
+        items = service.list_project_artifacts(project_id)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return [DatasetArtifactResponse.model_validate(item) for item in items]
+
+
+@router.get(
+    "/artifacts/{artifact_id}",
+    response_model=DatasetArtifactResponse,
+    summary="Get metadata for a single artifact",
+)
+def get_artifact(
+    artifact_id: uuid.UUID,
+    service: ArtifactService = Depends(get_artifact_service),
+) -> DatasetArtifactResponse:
+    """Retrieve metadata for a single DatasetArtifact."""
+    try:
+        item = service.get_artifact(artifact_id)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return DatasetArtifactResponse.model_validate(item)
+
+
+@router.get(
+    "/artifacts/{artifact_id}/download",
+    summary="Safely download a project artifact file",
+)
+def download_artifact(
+    artifact_id: uuid.UUID,
+    service: ArtifactService = Depends(get_artifact_service),
+) -> Response:
+    """Download an artifact safely with secret/database file protections."""
+    try:
+        artifact, data = service.get_downloadable_artifact(artifact_id)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ArtifactSecurityError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    return Response(
+        content=data,
+        media_type=artifact.mime_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{artifact.filename}"',
+            "X-Artifact-SHA256": artifact.sha256_checksum,
+        },
+    )
+
+
+@router.get(
+    "/workflows/{workflow_run_id}/quality",
+    response_model=WorkflowQualityResponse,
+    summary="Get validation and deduplication reports for a workflow run",
+)
+def get_workflow_quality(
+    workflow_run_id: uuid.UUID,
+    service: ArtifactService = Depends(get_artifact_service),
+) -> WorkflowQualityResponse:
+    """Return validation and deduplication reports for a workflow run."""
+    try:
+        payload = service.get_workflow_quality(workflow_run_id)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return WorkflowQualityResponse.model_validate(payload)
+
+
+@router.get(
+    "/workflows/{workflow_run_id}/benchmark",
+    response_model=WorkflowBenchmarkResponse,
+    summary="Get benchmark and dataset profile reports for a workflow run",
+)
+def get_workflow_benchmark(
+    workflow_run_id: uuid.UUID,
+    service: ArtifactService = Depends(get_artifact_service),
+) -> WorkflowBenchmarkResponse:
+    """Return benchmark and dataset profile reports for a workflow run."""
+    try:
+        payload = service.get_workflow_benchmark(workflow_run_id)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return WorkflowBenchmarkResponse.model_validate(payload)
+
+
+@router.get(
+    "/workflows/{workflow_run_id}/exports",
+    response_model=WorkflowExportsResponse,
+    summary="Get export manifest, review status, and artifacts for a workflow run",
+)
+def get_workflow_exports(
+    workflow_run_id: uuid.UUID,
+    service: ArtifactService = Depends(get_artifact_service),
+) -> WorkflowExportsResponse:
+    """Return export manifest, review status, and artifacts for a workflow run."""
+    try:
+        payload = service.get_workflow_exports(workflow_run_id)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return WorkflowExportsResponse.model_validate(payload)
+
+
+@router.post(
+    "/workflows/{workflow_run_id}/review-result",
+    response_model=ChatGPTReviewResult,
+    summary="Import and verify an independent ChatGPT QA review result",
+)
+def import_workflow_review_result(
+    workflow_run_id: uuid.UUID,
+    payload: dict[str, Any],
+    db: Session = Depends(get_db),
+    service: ArtifactService = Depends(get_artifact_service),
+) -> ChatGPTReviewResult:
+    """Validate package checksum and import a genuine ChatGPT review result."""
+    run = WorkflowRepository(db).get_by_id(workflow_run_id)
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workflow {workflow_run_id} not found",
+        )
+    if run.status not in (
+        WorkflowStatus.COMPLETED,
+        WorkflowStatus.COMPLETED_WITH_WARNINGS,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot import review result while workflow status is {run.status.value!r}."
+            ),
+        )
+
+    try:
+        return service.import_review_result(workflow_run_id, payload)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ReviewPackageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc

@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiClient } from "./api/client";
 import { AgentRegistryPanel } from "./components/AgentRegistryPanel";
+import { ArtifactExplorerPanel } from "./components/ArtifactExplorerPanel";
+import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
 import { CreateProjectForm } from "./components/CreateProjectForm";
+import { ExportDashboardPanel } from "./components/ExportDashboardPanel";
 import { ProjectDetails } from "./components/ProjectDetails";
 import { ProjectList } from "./components/ProjectList";
 import { ProviderStatusPanel } from "./components/ProviderStatusPanel";
+import { QualityDashboardPanel } from "./components/QualityDashboardPanel";
+import { ReviewStatusPanel } from "./components/ReviewStatusPanel";
 import { SpecificationPanel } from "./components/SpecificationPanel";
 import { StorageInfoPanel } from "./components/StorageInfoPanel";
 import { WorkflowPanel } from "./components/WorkflowPanel";
 import type {
   AgentDescriptor,
+  ChatGPTReviewResult,
+  DatasetArtifact,
   DatasetSpecCreateInput,
   DatasetSpecification,
   LLMProviderSummary,
@@ -19,6 +26,9 @@ import type {
   ProjectStorage,
   ProviderHealth,
   SystemHealth,
+  WorkflowBenchmarkResponse,
+  WorkflowExportsResponse,
+  WorkflowQualityResponse,
   WorkflowRun,
   WorkflowRunDetail,
 } from "./types/api";
@@ -49,35 +59,74 @@ export function App() {
   const [activeWorkflowDetail, setActiveWorkflowDetail] =
     useState<WorkflowRunDetail | null>(null);
 
-  const loadProjectContext = useCallback(async (projectId: string) => {
-    setLoadingSpecs(true);
-    setLoadingStorage(true);
-    setLoadingWorkflows(true);
+  const [artifacts, setArtifacts] = useState<DatasetArtifact[]>([]);
+  const [loadingPhase3, setLoadingPhase3] = useState(false);
+  const [workflowQuality, setWorkflowQuality] =
+    useState<WorkflowQualityResponse | null>(null);
+  const [workflowBenchmark, setWorkflowBenchmark] =
+    useState<WorkflowBenchmarkResponse | null>(null);
+  const [workflowExports, setWorkflowExports] =
+    useState<WorkflowExportsResponse | null>(null);
+
+  const loadWorkflowPhase3Data = useCallback(async (workflowRunId: string) => {
+    setLoadingPhase3(true);
     try {
-      const [specsData, storageData, workflowsData] = await Promise.all([
-        apiClient.listSpecifications(projectId),
-        apiClient.getProjectStorage(projectId),
-        apiClient.listProjectWorkflows(projectId),
+      const [qualityData, benchmarkData, exportsData] = await Promise.all([
+        apiClient.getWorkflowQuality(workflowRunId),
+        apiClient.getWorkflowBenchmark(workflowRunId),
+        apiClient.getWorkflowExports(workflowRunId),
       ]);
-      setSpecifications(specsData);
-      setStorage(storageData);
-      setWorkflows(workflowsData);
-      if (workflowsData.length > 0) {
-        const detail = await apiClient.getWorkflowDetail(workflowsData[0].id);
-        setActiveWorkflowDetail(detail);
-      } else {
-        setActiveWorkflowDetail(null);
-      }
-    } catch (err: unknown) {
-      setApiError(
-        err instanceof Error ? err.message : "Failed to load project details"
-      );
+      setWorkflowQuality(qualityData);
+      setWorkflowBenchmark(benchmarkData);
+      setWorkflowExports(exportsData);
+    } catch {
+      setWorkflowQuality(null);
+      setWorkflowBenchmark(null);
+      setWorkflowExports(null);
     } finally {
-      setLoadingSpecs(false);
-      setLoadingStorage(false);
-      setLoadingWorkflows(false);
+      setLoadingPhase3(false);
     }
   }, []);
+
+  const loadProjectContext = useCallback(
+    async (projectId: string) => {
+      setLoadingSpecs(true);
+      setLoadingStorage(true);
+      setLoadingWorkflows(true);
+      try {
+        const [specsData, storageData, workflowsData, artifactsData] =
+          await Promise.all([
+            apiClient.listSpecifications(projectId),
+            apiClient.getProjectStorage(projectId),
+            apiClient.listProjectWorkflows(projectId),
+            apiClient.listProjectArtifacts(projectId).catch(() => []),
+          ]);
+        setSpecifications(specsData);
+        setStorage(storageData);
+        setWorkflows(workflowsData);
+        setArtifacts(Array.isArray(artifactsData) ? artifactsData : []);
+        if (workflowsData.length > 0) {
+          const detail = await apiClient.getWorkflowDetail(workflowsData[0].id);
+          setActiveWorkflowDetail(detail);
+          await loadWorkflowPhase3Data(workflowsData[0].id);
+        } else {
+          setActiveWorkflowDetail(null);
+          setWorkflowQuality(null);
+          setWorkflowBenchmark(null);
+          setWorkflowExports(null);
+        }
+      } catch (err: unknown) {
+        setApiError(
+          err instanceof Error ? err.message : "Failed to load project details"
+        );
+      } finally {
+        setLoadingSpecs(false);
+        setLoadingStorage(false);
+        setLoadingWorkflows(false);
+      }
+    },
+    [loadWorkflowPhase3Data]
+  );
 
   const loadInitialData = useCallback(async () => {
     setLoadingProjects(true);
@@ -190,16 +239,28 @@ export function App() {
   async function handleSelectWorkflow(workflowRunId: string) {
     const detail = await apiClient.getWorkflowDetail(workflowRunId);
     setActiveWorkflowDetail(detail);
+    await loadWorkflowPhase3Data(workflowRunId);
   }
 
   async function handleRefreshWorkflow(workflowRunId: string) {
     if (!selectedProject) return;
-    const [detail, list] = await Promise.all([
+    const [detail, list, artifactsData] = await Promise.all([
       apiClient.getWorkflowDetail(workflowRunId),
       apiClient.listProjectWorkflows(selectedProject.id),
+      apiClient.listProjectArtifacts(selectedProject.id).catch(() => []),
     ]);
     setActiveWorkflowDetail(detail);
     setWorkflows(list);
+    setArtifacts(artifactsData);
+    await loadWorkflowPhase3Data(workflowRunId);
+  }
+
+  async function handleImportReviewResult(
+    workflowRunId: string,
+    payload: ChatGPTReviewResult
+  ) {
+    await apiClient.importReviewResult(workflowRunId, payload);
+    await handleRefreshWorkflow(workflowRunId);
   }
 
   async function handleCancelWorkflow(workflowRunId: string) {
@@ -291,6 +352,27 @@ export function App() {
                   onRefreshWorkflow={handleRefreshWorkflow}
                   onCancelWorkflow={handleCancelWorkflow}
                   onSupplyDecision={handleSupplyDecision}
+                />
+                <QualityDashboardPanel
+                  quality={workflowQuality}
+                  loading={loadingPhase3}
+                />
+                <BenchmarkDashboardPanel
+                  benchmark={workflowBenchmark}
+                  loading={loadingPhase3}
+                />
+                <ExportDashboardPanel
+                  exportsData={workflowExports}
+                  loading={loadingPhase3}
+                />
+                <ReviewStatusPanel
+                  exportsData={workflowExports}
+                  workflowRunId={activeWorkflowDetail?.id ?? null}
+                  onImportReviewResult={handleImportReviewResult}
+                />
+                <ArtifactExplorerPanel
+                  artifacts={artifacts}
+                  loading={loadingPhase3}
                 />
                 <SpecificationPanel
                   specifications={specifications}

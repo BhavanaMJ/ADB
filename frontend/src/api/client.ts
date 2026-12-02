@@ -1,5 +1,7 @@
 import type {
   AgentDescriptor,
+  ChatGPTReviewResult,
+  DatasetArtifact,
   DatasetSpecCreateInput,
   DatasetSpecification,
   LLMProviderSummary,
@@ -10,6 +12,9 @@ import type {
   ProjectStorage,
   ProviderHealth,
   SystemHealth,
+  WorkflowBenchmarkResponse,
+  WorkflowExportsResponse,
+  WorkflowQualityResponse,
   WorkflowRun,
   WorkflowRunDetail,
 } from "../types/api";
@@ -146,5 +151,46 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify({ decision }),
     });
+  },
+
+  listProjectArtifacts(projectId: string): Promise<DatasetArtifact[]> {
+    return request<DatasetArtifact[]>(`/api/v1/projects/${projectId}/artifacts`);
+  },
+
+  getArtifactDownloadUrl(artifactId: string): string {
+    return `${API_BASE_URL}/api/v1/artifacts/${artifactId}/download`;
+  },
+
+  getWorkflowQuality(workflowRunId: string): Promise<WorkflowQualityResponse> {
+    return request<WorkflowQualityResponse>(
+      `/api/v1/workflows/${workflowRunId}/quality`
+    );
+  },
+
+  getWorkflowBenchmark(
+    workflowRunId: string
+  ): Promise<WorkflowBenchmarkResponse> {
+    return request<WorkflowBenchmarkResponse>(
+      `/api/v1/workflows/${workflowRunId}/benchmark`
+    );
+  },
+
+  getWorkflowExports(workflowRunId: string): Promise<WorkflowExportsResponse> {
+    return request<WorkflowExportsResponse>(
+      `/api/v1/workflows/${workflowRunId}/exports`
+    );
+  },
+
+  importReviewResult(
+    workflowRunId: string,
+    payload: ChatGPTReviewResult
+  ): Promise<ChatGPTReviewResult> {
+    return request<ChatGPTReviewResult>(
+      `/api/v1/workflows/${workflowRunId}/review-result`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
   },
 };

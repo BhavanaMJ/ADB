@@ -1,6 +1,5 @@
-"""Curator agent: normalizes records and maintains a traceable audit trail."""
+"""Curator agent: normalizes records, runs deduplication, and maintains audit trails."""
 
-import json
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -14,6 +13,7 @@ from app.agents.base import (
     AgentResult,
     BaseAgent,
 )
+from app.validators import DeduplicationConfig, DuplicateDetector
 
 
 class CuratorInput(BaseModel):
@@ -21,6 +21,12 @@ class CuratorInput(BaseModel):
 
     dataset_type: str = Field(min_length=1)
     records: list[dict[str, Any]] = Field(default_factory=list)
+    project_slug: str | None = None
+    project_id: str = "standalone"
+    workflow_id: str = "standalone"
+    dataset_name: str = "dataset"
+    quarantine_duplicates: bool = False
+    deduplication_config: DeduplicationConfig = Field(default_factory=DeduplicationConfig)
 
 
 class CurationAuditEntry(BaseModel):
@@ -35,28 +41,34 @@ class CurationAuditEntry(BaseModel):
 
 
 class CuratorOutput(BaseModel):
-    """Structured curation output preserving all original records and audit history."""
+    """Structured curation and deduplication output preserving audit history."""
 
     curated_records: list[dict[str, Any]] = Field(default_factory=list)
+    accepted_records: list[dict[str, Any]] = Field(default_factory=list)
+    rejected_records: list[dict[str, Any]] = Field(default_factory=list)
     original_count: int = Field(ge=0)
     curated_count: int = Field(ge=0)
     duplicate_record_ids: list[str] = Field(default_factory=list)
     audit_trail: list[CurationAuditEntry] = Field(default_factory=list)
+    deduplication_summary: dict[str, Any] = Field(default_factory=dict)
+    artifact_paths: dict[str, str] = Field(default_factory=dict)
 
 
 class CuratorAgent(BaseAgent[CuratorOutput]):
-    """Agent 4: Normalizes formatting and flags duplicates without deleting records."""
+    """Agent 4: Normalizes formatting and runs deterministic deduplication."""
 
     agent_name = AgentName.CURATOR
-    description = "Normalizes candidate records, flags duplicates, and preserves audit trails."
+    description = (
+        "Normalizes candidate records, runs deduplication, and preserves audit trails."
+    )
     uses_llm = False
     prompt_version = "v1"
-    capabilities = ["normalization", "duplicate_detection", "audit_trail"]
+    capabilities = ["normalization", "duplicate_detection", "deduplication", "audit_trail"]
 
     async def execute(
         self,
         agent_input: BaseModel,
-        _context: AgentExecutionContext,
+        context: AgentExecutionContext,
     ) -> AgentResult[CuratorOutput]:
         started_at = datetime.now(timezone.utc)
         t0 = time.perf_counter()
@@ -74,10 +86,8 @@ class CuratorAgent(BaseAgent[CuratorOutput]):
                 prompt_version=self.prompt_version,
             )
 
-        curated_records: list[dict[str, Any]] = []
+        normalized_records: list[dict[str, Any]] = []
         audit_trail: list[CurationAuditEntry] = []
-        seen_fingerprints: set[str] = set()
-        duplicate_ids: list[str] = []
 
         for idx, raw_record in enumerate(data.records, start=1):
             record = dict(raw_record)
@@ -108,20 +118,44 @@ class CuratorAgent(BaseAgent[CuratorOutput]):
                                 reason="Normalized whitespace",
                             )
                         )
+            normalized_records.append(record)
 
-            fingerprint_source = {k: v for k, v in record.items() if k != "record_id"}
-            fingerprint = json.dumps(fingerprint_source, sort_keys=True, ensure_ascii=False)
-            if fingerprint in seen_fingerprints:
-                duplicate_ids.append(record_id)
-            else:
-                seen_fingerprints.add(fingerprint)
+        detector = DuplicateDetector()
+        dedup_report = detector.run(
+            normalized_records,
+            workflow_id=data.workflow_id,
+            project_id=data.project_id,
+            dataset_name=data.dataset_name,
+            config=data.deduplication_config,
+        )
 
-            curated_records.append(record)
+        artifact_paths: dict[str, str] = {}
+        if context.storage_service is not None and data.project_slug:
+            artifact_paths = detector.persist_report(
+                context.storage_service,
+                data.project_slug,
+                dedup_report,
+            )
+
+        duplicate_ids = [
+            entry.record_id
+            for entry in dedup_report.audit_entries
+            if entry.action == "quarantined_duplicate"
+        ]
+        output_records = (
+            dedup_report.accepted_records if data.quarantine_duplicates else normalized_records
+        )
 
         warnings: list[str] = []
         if duplicate_ids:
             warnings.append(
-                f"Flagged {len(duplicate_ids)} exact duplicate record(s) without deletion"
+                f"Detected {len(duplicate_ids)} duplicate record(s) "
+                f"(quarantined={data.quarantine_duplicates})"
+            )
+        if dedup_report.metrics.near_duplicate_candidate_count > 0:
+            warnings.append(
+                f"Flagged {dedup_report.metrics.near_duplicate_candidate_count} "
+                "potential near-duplicate record(s) for review"
             )
 
         status = (
@@ -134,11 +168,15 @@ class CuratorAgent(BaseAgent[CuratorOutput]):
             status=status,
             input_summary={"record_count": len(data.records), "dataset_type": data.dataset_type},
             output=CuratorOutput(
-                curated_records=curated_records,
+                curated_records=output_records,
+                accepted_records=dedup_report.accepted_records,
+                rejected_records=dedup_report.rejected_records,
                 original_count=len(data.records),
-                curated_count=len(curated_records),
+                curated_count=len(output_records),
                 duplicate_record_ids=duplicate_ids,
                 audit_trail=audit_trail,
+                deduplication_summary=dedup_report.metrics.model_dump(),
+                artifact_paths=artifact_paths,
             ),
             warnings=warnings,
             started_at=started_at,

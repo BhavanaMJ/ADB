@@ -25,3 +25,4 @@ Every agent:
 
 - **Synthesizer (`synthesizer`):** Unconditionally forces `origin="synthetic"` on every generated record regardless of model-provided values, enforces `batch_size` (rejecting excess records), and reports `generated_count`, `accepted_count`, `rejected_count`, and `excess_rejected_count`.
 - **Researcher (`researcher`):** Restricts returned `sources` to explicitly configured `configured_sources`, rejects unconfigured sources (`rejected_unconfigured_sources`), keeps `license_status="unverified"` without independent legal evidence, and reports `retrieval_performed=False` when retrieval capability is not configured.
+- **Deterministic Quality & Export Agents (`curator`, `validator`, `benchmarker`, `exporter`):** Orchestrate reusable domain services (`app/validators/`, `app/benchmarking/`, `app/exporting/`) without LLM calls, preserving provenance, audit trails, and `commercial_ready=false` / `release_ready=false`.

@@ -36,10 +36,13 @@ class WorkflowGraphState(TypedDict, total=False):
     research: dict[str, Any] | None
     candidate_records: list[dict[str, Any]]
     curated_records: list[dict[str, Any]]
+    deduplication_result: dict[str, Any] | None
     validation_result: dict[str, Any] | None
     review_result: dict[str, Any] | None
     benchmark_result: dict[str, Any] | None
     export_result: dict[str, Any] | None
+    split_config: dict[str, Any] | None
+    export_formats: list[str] | None
 
     warnings: list[str]
     errors: list[str]

@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { ArtifactExplorerPanel } from "./components/ArtifactExplorerPanel";
+import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
+import { ExportDashboardPanel } from "./components/ExportDashboardPanel";
+import { QualityDashboardPanel } from "./components/QualityDashboardPanel";
+import { ReviewStatusPanel } from "./components/ReviewStatusPanel";
 
 function mockFetch(routes: Record<string, unknown>, failProjects = false) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -296,5 +301,227 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
     render(<App />);
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/Database offline/i);
+  });
+
+  it("renders Phase 3 quality, benchmark, export, artifact, and review panels", () => {
+    render(
+      <div>
+        <QualityDashboardPanel
+          loading={false}
+          quality={{
+            workflow_run_id: "wf-1",
+            project_id: "proj-1",
+            status: "completed",
+            validation_report: {
+              workflow_id: "wf-1",
+              project_id: "proj-1",
+              dataset_name: "DemoQA",
+              schema_id: "qa-pairs",
+              schema_version: "v1",
+              validation_timestamp: "2026-12-02T00:00:00Z",
+              total_records: 4,
+              valid_records: 4,
+              invalid_records: 0,
+              warning_count: 1,
+              error_count: 0,
+              info_count: 0,
+              duplicate_record_ids: [],
+              passed: true,
+              status: "passed_with_warnings",
+              findings: [
+                {
+                  rule_id: "QUALITY_PROVENANCE_COMPLETENESS",
+                  severity: "warning",
+                  record_id: "r1",
+                  field: "source",
+                  message: "Missing source attribution",
+                  recommended_correction: "Attach source_id",
+                  blocking: false,
+                },
+              ],
+              summary_by_severity: { error: 0, warning: 1, info: 0 },
+              provenance_summary: {},
+            },
+            deduplication_report: {
+              metrics: {
+                input_record_count: 6,
+                unique_record_count: 4,
+                exact_duplicate_count: 1,
+                normalized_duplicate_count: 1,
+                near_duplicate_candidate_count: 0,
+                rejected_duplicate_count: 2,
+                accepted_record_count: 4,
+                duplicate_percentage: 33.33,
+                detection_method_counts: { exact_hash: 1, normalized_text: 1 },
+              },
+            },
+          }}
+        />
+        <BenchmarkDashboardPanel
+          loading={false}
+          benchmark={{
+            workflow_run_id: "wf-1",
+            project_id: "proj-1",
+            status: "completed",
+            dataset_profile: null,
+            benchmark_report: {
+              workflow_id: "wf-1",
+              dataset_name: "DemoQA",
+              dataset_type: "qa-pairs",
+              schema_id: "qa-pairs",
+              schema_version: "v1",
+              executed_at: "2026-12-02T00:00:00Z",
+              profile: {
+                total_records: 4,
+                unique_records: 4,
+                duplicate_records: 0,
+                dataset_size_bytes: 512,
+                schema_validity_percentage: 100.0,
+                origin_distribution: { synthetic: 4 },
+                category_distribution: { science: 3, history: 1 },
+                label_distribution: {},
+                class_imbalance_ratio: 3.0,
+                field_profiles: [],
+                split_counts: { full: 4 },
+              },
+              quality_metrics: [
+                {
+                  name: "completeness",
+                  value: 100.0,
+                  scale: "0-100",
+                  unit: "percent",
+                  formula: "populated / total * 100",
+                  interpretation: "All required fields populated",
+                  supported: true,
+                  status: "computed",
+                  missing_prerequisites: [],
+                },
+              ],
+              dataset_type_metrics: {},
+              unsupported_metrics: [
+                {
+                  name: "model_accuracy",
+                  value: null,
+                  scale: "0.0-1.0",
+                  unit: "ratio",
+                  formula: "correct / total",
+                  interpretation: "Requires prediction and ground truth fields",
+                  supported: false,
+                  status: "unsupported",
+                  missing_prerequisites: ["prediction_field"],
+                },
+              ],
+              split_summary: {},
+              leakage_findings: [],
+              leakage_limitations: [],
+            },
+          }}
+        />
+        <ExportDashboardPanel
+          loading={false}
+          exportsData={{
+            workflow_run_id: "wf-1",
+            project_id: "proj-1",
+            status: "completed",
+            review_package_exists: true,
+            review_package_checksum: "abc123",
+            review_state: "review_pending",
+            latest_review_result: null,
+            review_history: [],
+            export_manifest: {
+              project_id: "proj-1",
+              workflow_id: "wf-1",
+              dataset_name: "DemoQA",
+              dataset_version: 1,
+              schema_id: "qa-pairs",
+              schema_version: "v1",
+              export_timestamp: "2026-12-02T00:00:00Z",
+              export_formats: ["jsonl", "parquet", "huggingface"],
+              files: [
+                {
+                  relative_path: "07_packaging/jsonl/dataset.jsonl",
+                  format: "jsonl",
+                  split: "full",
+                  record_count: 4,
+                  file_size: 512,
+                  sha256_checksum: "deadbeef12345678",
+                  verified: true,
+                },
+              ],
+              record_counts: { full: 4 },
+              split_counts: { full: 4 },
+              commercial_ready: false,
+              release_ready: false,
+            },
+            artifacts: [
+              {
+                id: "art-1",
+                project_id: "proj-1",
+                workflow_run_id: "wf-1",
+                artifact_type: "packaging",
+                artifact_format: "jsonl",
+                relative_path: "07_packaging/jsonl/dataset.jsonl",
+                filename: "dataset.jsonl",
+                mime_type: "application/x-ndjson",
+                file_size: 512,
+                sha256_checksum: "deadbeef12345678",
+                record_count: 4,
+                summary_metadata: {},
+                version: 1,
+                created_at: "2026-12-02T00:00:00Z",
+                updated_at: "2026-12-02T00:00:00Z",
+              },
+            ],
+          }}
+        />
+        <ReviewStatusPanel
+          workflowRunId="wf-1"
+          onImportReviewResult={async () => {}}
+          exportsData={{
+            workflow_run_id: "wf-1",
+            project_id: "proj-1",
+            status: "completed",
+            export_manifest: null,
+            review_package_exists: true,
+            review_package_checksum: "abc123",
+            review_state: "review_pending",
+            latest_review_result: null,
+            review_history: [],
+            artifacts: [],
+          }}
+        />
+        <ArtifactExplorerPanel
+          loading={false}
+          artifacts={[
+            {
+              id: "art-1",
+              project_id: "proj-1",
+              workflow_run_id: "wf-1",
+              artifact_type: "packaging",
+              artifact_format: "jsonl",
+              relative_path: "07_packaging/jsonl/dataset.jsonl",
+              filename: "dataset.jsonl",
+              mime_type: "application/x-ndjson",
+              file_size: 512,
+              sha256_checksum: "deadbeef12345678",
+              record_count: 4,
+              summary_metadata: {},
+              version: 1,
+              created_at: "2026-12-02T00:00:00Z",
+              updated_at: "2026-12-02T00:00:00Z",
+            },
+          ]}
+        />
+      </div>
+    );
+
+    expect(screen.getByText(/passed_with_warnings/i)).toBeInTheDocument();
+    expect(screen.getByText(/QUALITY_PROVENANCE_COMPLETENESS/i)).toBeInTheDocument();
+    expect(screen.getByText(/model_accuracy/i)).toBeInTheDocument();
+    expect(screen.getByText(/commercial_ready=false/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Review Pending \(Independent QA Not Yet Imported\)/i)
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /Download/i })).toHaveLength(2);
   });
 });

@@ -181,3 +181,214 @@ export interface WorkflowRunDetail extends WorkflowRun {
   agent_runs: AgentRun[];
   events: WorkflowEvent[];
 }
+
+export type ArtifactType =
+  | "generation"
+  | "quality"
+  | "benchmark"
+  | "packaging"
+  | "chatgpt_review"
+  | "release";
+
+export interface DatasetArtifact {
+  id: string;
+  project_id: string;
+  workflow_run_id: string;
+  artifact_type: ArtifactType;
+  artifact_format: string;
+  relative_path: string;
+  filename: string;
+  mime_type: string;
+  file_size: number;
+  sha256_checksum: string;
+  record_count: number | null;
+  summary_metadata: Record<string, unknown>;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ValidationFinding {
+  rule_id: string;
+  severity: "error" | "warning" | "info";
+  record_id: string | null;
+  field: string | null;
+  message: string;
+  recommended_correction: string;
+  blocking: boolean;
+}
+
+export interface ValidationReport {
+  workflow_id: string;
+  project_id: string;
+  dataset_name: string;
+  schema_id: string;
+  schema_version: string;
+  validation_timestamp: string;
+  total_records: number;
+  valid_records: number;
+  invalid_records: number;
+  warning_count: number;
+  error_count: number;
+  info_count: number;
+  duplicate_record_ids: string[];
+  passed: boolean;
+  status: "passed" | "passed_with_warnings" | "failed" | "blocked";
+  findings: ValidationFinding[];
+  summary_by_severity: Record<string, number>;
+  provenance_summary: Record<string, unknown>;
+}
+
+export interface DeduplicationReport {
+  metrics: {
+    input_record_count: number;
+    unique_record_count: number;
+    exact_duplicate_count: number;
+    normalized_duplicate_count: number;
+    near_duplicate_candidate_count: number;
+    rejected_duplicate_count: number;
+    accepted_record_count: number;
+    duplicate_percentage: number;
+    detection_method_counts: Record<string, number>;
+  };
+}
+
+export interface WorkflowQualityResponse {
+  workflow_run_id: string;
+  project_id: string;
+  status: string;
+  validation_report: ValidationReport | null;
+  deduplication_report: DeduplicationReport | null;
+}
+
+export interface QualityMetric {
+  name: string;
+  value: number | null;
+  scale: string;
+  unit: string;
+  formula: string;
+  interpretation: string;
+  supported: boolean;
+  status: string;
+  missing_prerequisites: string[];
+}
+
+export interface FieldProfile {
+  field_name: string;
+  missing_count: number;
+  empty_count: number;
+  type_distribution: Record<string, number>;
+  min_string_length: number | null;
+  max_string_length: number | null;
+  avg_string_length: number | null;
+  avg_word_count: number | null;
+}
+
+export interface DatasetProfile {
+  total_records: number;
+  unique_records: number;
+  duplicate_records: number;
+  dataset_size_bytes: number;
+  schema_validity_percentage: number;
+  origin_distribution: Record<string, number>;
+  category_distribution: Record<string, number>;
+  label_distribution: Record<string, number>;
+  class_imbalance_ratio: number | null;
+  field_profiles: FieldProfile[];
+  split_counts: Record<string, number>;
+}
+
+export interface LeakageFinding {
+  leakage_type: string;
+  severity: string;
+  splits_involved: string[];
+  affected_record_ids: string[];
+  count: number;
+  description: string;
+}
+
+export interface BenchmarkReport {
+  workflow_id: string;
+  dataset_name: string;
+  dataset_type: string;
+  schema_id: string;
+  schema_version: string;
+  executed_at: string;
+  profile: DatasetProfile;
+  quality_metrics: QualityMetric[];
+  dataset_type_metrics: Record<string, unknown>;
+  unsupported_metrics: QualityMetric[];
+  split_summary: Record<string, unknown>;
+  leakage_findings: LeakageFinding[];
+  leakage_limitations: string[];
+}
+
+export interface WorkflowBenchmarkResponse {
+  workflow_run_id: string;
+  project_id: string;
+  status: string;
+  benchmark_report: BenchmarkReport | null;
+  dataset_profile: DatasetProfile | null;
+}
+
+export interface ExportedFileInfo {
+  relative_path: string;
+  format: string;
+  split: string;
+  record_count: number;
+  file_size: number;
+  sha256_checksum: string;
+  verified: boolean;
+}
+
+export interface ExportManifest {
+  project_id: string;
+  workflow_id: string;
+  dataset_name: string;
+  dataset_version: number;
+  schema_id: string;
+  schema_version: string;
+  export_timestamp: string;
+  export_formats: string[];
+  files: ExportedFileInfo[];
+  record_counts: Record<string, number>;
+  split_counts: Record<string, number>;
+  commercial_ready: boolean;
+  release_ready: boolean;
+}
+
+export interface ChatGPTReviewResult {
+  workflow_id: string;
+  dataset_name: string;
+  review_status: "approved" | "needs_revision" | "blocked";
+  findings: Array<{
+    severity: "error" | "warning" | "info";
+    message: string;
+    affected_record_ids: string[];
+    recommended_action: string;
+  }>;
+  severity: "error" | "warning" | "info";
+  affected_record_ids: string[];
+  recommended_actions: string[];
+  reviewer_type: string;
+  reviewed_at: string;
+  review_package_checksum: string;
+  review_performed: boolean;
+}
+
+export interface WorkflowExportsResponse {
+  workflow_run_id: string;
+  project_id: string;
+  status: string;
+  export_manifest: ExportManifest | null;
+  review_package_exists: boolean;
+  review_package_checksum: string | null;
+  review_state: string;
+  latest_review_result: ChatGPTReviewResult | null;
+  review_history: Array<{
+    imported_at: string;
+    commercial_ready: boolean;
+    result: ChatGPTReviewResult;
+  }>;
+  artifacts: DatasetArtifact[];
+}
