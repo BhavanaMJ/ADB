@@ -2,7 +2,7 @@
 
 **ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
 
-> **Current Status:** Phase 3 — Workflow-Scoped Validation, Deduplication, Benchmarking, Immutable Exports & Verified Review Lifecycle.
+> **Current Status:** Phase 4 — Production Hardening & Cloud Readiness (Optional PostgreSQL, S3/MinIO, Observability, Rate Limiting & Docker Packaging; Local-First Default Preserved).
 
 ## Architecture Overview
 
@@ -10,8 +10,9 @@
 - **Backend:** Python + FastAPI (`backend/`)
 - **Orchestration (Phase 1+):** LangGraph
 - **AI Providers (Phase 1+):** OpenRouter (cloud) and Ollama (local)
-- **Database (Phase 1+):** SQLite + SQLAlchemy + Alembic
-- **Dataset Storage:** Local filesystem (`projects/`)
+- **Database (Phase 1+):** SQLite (default) + optional PostgreSQL (`psycopg`), SQLAlchemy, Alembic
+- **Dataset Storage:** Local filesystem (`projects/`, default) + optional S3/MinIO (`S3Storage`, exports remain `LocalStorage`-only)
+- **Observability & Protection (Phase 4):** Request correlation (`X-Request-ID`), `/ready`, `/metrics` (Prometheus), configurable rate limiting (`memory` / `redis`), and Docker Compose packaging
 - **Testing:** `pytest` (backend), `Vitest` (frontend)
 
 ## Repository Layout
@@ -78,6 +79,8 @@ cp .env.example .env
 - [Deduplication Pipeline](docs/validation/DEDUPLICATION.md)
 - [Benchmark Engine](docs/benchmarking/BENCHMARK_ENGINE.md)
 - [Export Formats](docs/exporting/EXPORT_FORMATS.md)
+- [Production Deployment & Cloud Readiness](docs/deployment/PRODUCTION_DEPLOYMENT.md)
+- [Phase 4 Completion Report](docs/reports/PHASE_4_COMPLETION_REPORT.md)
 - [Dataset Cards](docs/exporting/DATASET_CARDS.md)
 - [ChatGPT Review Package](docs/exporting/CHATGPT_REVIEW_PACKAGE.md)
 - [Phase 0 Completion Report](docs/reports/PHASE_0_COMPLETION_REPORT.md)

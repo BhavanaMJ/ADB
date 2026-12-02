@@ -36,3 +36,8 @@ projects/{project_slug}/
   1. Stage the workspace into `projects/_archived/` (`stage_project_workspace`).
   2. Delete the database record and `commit()`. If the DB commit fails, `rollback()` and restore the staged workspace back to `projects/{slug}` (`restore_staged_workspace`).
   3. Only after DB commit succeeds, permanently delete the staged directory when `confirm=True` (`finalize_staged_deletion`), or leave it in `_archived/` when `archive=True`.
+
+## 4. Optional S3 / MinIO Adapter (`S3Storage`, Phase 4)
+
+- `S3Storage` (`app/storage/s3_storage.py`) implements `StorageBackend` over AWS S3 or MinIO (`STORAGE_PROVIDER=s3`) using prefix isolation (`{s3_prefix}/{project_slug}/`) and reversible `_archived/` staging for project deletion compensation.
+- **Export Safety Limitation:** `ExportService` and `_immutable.py` require `LocalStorage` POSIX atomic primitives (`os.link`, `os.replace`, `fsync`) and fail closed with `ExportEngineError` on `S3Storage`.

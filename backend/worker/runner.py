@@ -31,7 +31,7 @@ from app.database.session import get_session_factory
 from app.llm import ModelRouter, get_model_router
 from app.registries import PromptRegistry, SchemaRegistry, TemplateRegistry
 from app.services.artifact_service import ArtifactService
-from app.storage import LocalStorage, StorageService
+from app.storage import build_storage_service
 from app.workflows import WorkflowGraphState, build_dataset_workflow_graph
 
 logger = get_logger(__name__)
@@ -309,6 +309,20 @@ class WorkflowWorker:
         lease_renew_interval_seconds: float | None = None,
     ) -> None:
         self._settings = settings or get_settings()
+        if self._settings.checkpoint_provider != "sqlite":
+            raise ValueError(
+                f"Unsupported checkpoint_provider={self._settings.checkpoint_provider!r}: "
+                "Phase 4 only supports SQLite-backed LangGraph checkpoints with atomic "
+                "BEGIN IMMEDIATE fencing."
+            )
+        if (
+            self._settings.database_provider == "postgresql"
+            and (self._settings.app_env == "production" or self._settings.multi_instance_mode)
+        ):
+            raise ValueError(
+                "Unsupported production configuration: PostgreSQL application database "
+                "cannot silently pair with local SQLite workflow checkpoints."
+            )
         self._session_factory = session_factory or get_session_factory()
         self._model_router_factory = model_router_factory or get_model_router
         self._checkpoint_db_path = (
@@ -741,7 +755,7 @@ class WorkflowWorker:
             schema_registry,
         )
         prompt_registry = PromptRegistry(self._settings.resolved_prompts_dir)
-        storage_service = StorageService(LocalStorage(self._settings.resolved_projects_dir))
+        storage_service = build_storage_service(self._settings)
         return AgentExecutionContext(
             model_router=self._model_router_factory(),
             prompt_registry=prompt_registry,

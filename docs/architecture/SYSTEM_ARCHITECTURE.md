@@ -30,7 +30,7 @@ ADB (Autonomous Dataset Builder) is built as a **local-first**, modular, multi-a
 ## 3. Backend Subsystems
 
 - **`app/api/`**: FastAPI routers and Pydantic request/response contracts.
-- **`app/core/`**: Environment-backed configuration (`pydantic-settings`) and structured logging.
+- **`app/core/`**: Environment-backed configuration (`pydantic-settings` with fail-closed production validation), structured JSON logging with `X-Request-ID` correlation, Prometheus metrics (`metrics.py`), and configurable API rate limiting (`rate_limit.py`, Phase 4).
 - **`app/database/`**: SQLAlchemy models, session management, and Alembic migrations (Phase 1+).
 - **`app/llm/`**: Provider-agnostic LLM abstraction supporting OpenRouter and Ollama without hardcoded model names (Phase 1+).
 - **`app/registries/`**: Centralized Prompt (`prompts/`), Schema (`schemas/`), and Dataset Template (`dataset_templates/`) registries (Phase 2).

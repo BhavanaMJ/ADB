@@ -1,9 +1,10 @@
-# Environment variables
+# Environment variables & deployment overrides
 .env
 .env.local
 .env.*.local
 backend/.env
 frontend/.env
+docker-compose.override.yml
 
 # Python
 .venv/

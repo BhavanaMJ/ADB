@@ -17,7 +17,8 @@ from app.storage.path_manager import (
     validate_slug,
     workflow_artifact_prefix,
 )
-from app.storage.storage_service import StorageService, get_storage_service
+from app.storage.s3_storage import S3Storage
+from app.storage.storage_service import StorageService, build_storage_service, get_storage_service
 
 __all__ = [
     "FileAlreadyExistsError",
@@ -28,6 +29,7 @@ __all__ = [
     "PROJECT_WORKSPACE_DIRS",
     "PathManager",
     "PathTraversalError",
+    "S3Storage",
     "StorageBackend",
     "StorageError",
     "StoragePermissionError",
@@ -35,6 +37,7 @@ __all__ = [
     "StorageUsage",
     "WorkspaceDeletionNotConfirmedError",
     "WorkspaceInfo",
+    "build_storage_service",
     "get_storage_service",
     "sanitize_slug",
     "validate_slug",

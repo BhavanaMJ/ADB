@@ -8,7 +8,11 @@ from sqlalchemy import pool
 from app.core.config import Settings
 from app.database import models as _models  # noqa: F401 - register ORM models
 from app.database.base import Base
-from app.database.session import create_db_engine
+from app.database.session import (
+    _configure_sqlite_foreign_keys,
+    create_db_engine,
+    normalize_database_url,
+)
 
 config = context.config
 
@@ -31,13 +35,14 @@ def _get_database_url() -> str:
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = _get_database_url()
+    url = normalize_database_url(_get_database_url())
+    is_sqlite = url.startswith("sqlite")
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        render_as_batch=True,
+        render_as_batch=is_sqlite,
     )
 
     with context.begin_transaction():
@@ -46,14 +51,12 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
-    url = _get_database_url()
+    url = normalize_database_url(_get_database_url())
     connectable = create_db_engine(url)
     # Use NullPool for short-lived migration connections.
     if connectable.pool is not None:
         connectable.dispose()
     from sqlalchemy import create_engine, event
-
-    from app.database.session import _configure_sqlite_foreign_keys
 
     is_sqlite = url.startswith("sqlite")
     connect_args = {"check_same_thread": False} if is_sqlite else {}
@@ -65,7 +68,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
-            render_as_batch=True,
+            render_as_batch=is_sqlite,
         )
 
         with context.begin_transaction():

@@ -23,7 +23,8 @@
 - Dataset card generation (`07_packaging/README.md`), JSONL/Parquet/Hugging Face exports, export manifests, and ChatGPT QA review packages (`app/exporting/`).
 - `DatasetArtifact` persistence (`425dc59641eb`), artifact/quality/benchmark/export APIs, and React Phase 3 dashboards.
 
-## Phase 4 — Production Hardening & Cloud Readiness
-- Optional PostgreSQL and object-storage adapters.
-- Observability, rate limiting, and deployment packaging.
+## Phase 4 — Production Hardening & Cloud Readiness (Completed)
+- Optional PostgreSQL database engine/pooling (`psycopg[binary]`) and Alembic cross-database compatibility, with explicit fail-closed checkpoint provider guards.
+- Optional S3/MinIO object-storage adapter (`S3Storage`) with reversible staged archival and fail-closed `LocalStorage` enforcement for atomic exports.
+- Request correlation (`X-Request-ID`), `/ready` readiness probe, Prometheus `/metrics`, configurable `memory`/`redis` API rate limiting, and multi-stage Docker + Compose packaging.
 

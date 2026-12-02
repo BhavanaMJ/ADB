@@ -38,7 +38,35 @@ class Settings(BaseSettings):
     dataset_templates_dir: str = Field(default="dataset_templates")
 
     # Database
+    database_provider: Literal["sqlite", "postgresql"] = Field(default="sqlite")
     database_url: str = Field(default="")
+    database_pool_size: int = Field(default=10, ge=1, le=100)
+    database_max_overflow: int = Field(default=20, ge=0, le=100)
+    database_pool_timeout: float = Field(default=30.0, gt=0.0)
+    database_pool_recycle: int = Field(default=1800, ge=60)
+    checkpoint_provider: Literal["sqlite", "postgresql"] = Field(default="sqlite")
+
+    # Object Storage (optional S3 / MinIO)
+    storage_provider: Literal["local", "s3"] = Field(default="local")
+    s3_bucket: str = Field(default="")
+    s3_endpoint_url: str = Field(default="")
+    s3_region: str = Field(default="us-east-1")
+    s3_prefix: str = Field(default="adb")
+    s3_use_ssl: bool = Field(default=True)
+    s3_verify_ssl: bool = Field(default=True)
+
+    # Observability & Rate Limiting
+    metrics_enabled: bool = Field(default=True)
+    multi_instance_mode: bool = Field(default=False)
+    trusted_proxy_hosts: str = Field(default="")
+    rate_limit_enabled: bool = Field(default=True)
+    rate_limit_backend: Literal["memory", "redis"] = Field(default="memory")
+    rate_limit_default_requests: int = Field(default=120, ge=1)
+    rate_limit_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_llm_requests: int = Field(default=30, ge=1)
+    rate_limit_workflow_requests: int = Field(default=20, ge=1)
+    rate_limit_artifact_requests: int = Field(default=60, ge=1)
+    redis_url: str = Field(default="")
 
     # LLM Gateway & Cost Controls
     paid_api_enabled: bool = Field(default=False)
@@ -103,8 +131,68 @@ class Settings(BaseSettings):
         """Return configured database URL or default SQLite path inside projects/."""
         if self.database_url:
             return self.database_url
+        if self.database_provider == "postgresql":
+            raise ValueError(
+                "DATABASE_URL must be configured when database_provider='postgresql'."
+            )
         db_path = self.resolved_projects_dir / "adb.db"
         return f"sqlite:///{db_path}"
+
+    def validate_runtime_configuration(self) -> None:
+        """Fail closed on unsafe or unsupported provider/security combinations."""
+        if self.app_env == "production" and "*" in self.cors_origin_list:
+            raise ValueError(
+                "Wildcard CORS origins ('*') are forbidden in production when "
+                "credentials are enabled."
+            )
+
+        if self.database_provider == "postgresql":
+            if not self.database_url or not (
+                self.database_url.startswith("postgresql://")
+                or self.database_url.startswith("postgresql+psycopg://")
+            ):
+                raise ValueError(
+                    "database_provider='postgresql' requires a valid 'postgresql://' or "
+                    "'postgresql+psycopg://' DATABASE_URL."
+                )
+        elif self.database_url and not self.database_url.startswith("sqlite:"):
+            raise ValueError(
+                "database_provider='sqlite' cannot be paired with a non-SQLite DATABASE_URL."
+            )
+
+        if self.checkpoint_provider == "postgresql":
+            raise ValueError(
+                "checkpoint_provider='postgresql' is not supported in Phase 4 because "
+                "LangGraph atomic checkpoint fencing requires SQLite BEGIN IMMEDIATE parity."
+            )
+
+        if (
+            self.database_provider == "postgresql"
+            and self.checkpoint_provider == "sqlite"
+            and (self.app_env == "production" or self.multi_instance_mode)
+        ):
+            raise ValueError(
+                "Unsupported production configuration: database_provider='postgresql' cannot "
+                "silently use local SQLite checkpoints in production or multi-instance mode."
+            )
+
+        if self.storage_provider == "s3":
+            if not self.s3_bucket.strip():
+                raise ValueError("s3_bucket is required when storage_provider='s3'.")
+            if self.s3_endpoint_url and not (
+                self.s3_endpoint_url.startswith("http://")
+                or self.s3_endpoint_url.startswith("https://")
+            ):
+                raise ValueError("s3_endpoint_url must start with 'http://' or 'https://'.")
+
+        if self.rate_limit_enabled:
+            if self.rate_limit_backend == "redis" and not self.redis_url.strip():
+                raise ValueError("redis_url is required when rate_limit_backend='redis'.")
+            if self.multi_instance_mode and self.rate_limit_backend == "memory":
+                raise ValueError(
+                    "In-memory rate limiting is not safe when multi_instance_mode=True; "
+                    "configure rate_limit_backend='redis' with redis_url."
+                )
 
 
 @lru_cache(maxsize=1)

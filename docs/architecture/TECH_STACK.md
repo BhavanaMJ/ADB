@@ -15,7 +15,9 @@ All core technology decisions for ADB are fixed for consistency across phases:
 | Agent Orchestration | LangGraph | Stateful multi-agent workflows | Phase 1+ |
 | Cloud AI | OpenRouter | Unified access to cloud LLMs | Phase 1+ |
 | Local AI | Ollama | Local LLM inference | Phase 1+ |
-| Database & ORM | SQLite + SQLAlchemy | Local-first relational persistence | Phase 1+ |
+| Database & ORM | SQLite (default) / PostgreSQL (optional `psycopg`) + SQLAlchemy | Local-first relational persistence with optional cloud DB | Phase 1+ / Phase 4 |
 | Migrations | Alembic | Versioned database schema migrations | Phase 1+ |
-| Dataset Storage | Local filesystem (`projects/`) | Portable dataset artifacts | Phase 0 (dir) / Phase 1+ |
+| Dataset Storage | Local filesystem (`projects/`, default) / S3 & MinIO (optional `boto3`) | Portable dataset artifacts & optional object storage | Phase 0 / Phase 4 |
+| Observability & Protection | Prometheus (`prometheus-client`) & Redis (`redis`, optional) | Request correlation, `/ready`, `/metrics`, rate limiting | Phase 4 |
+| Deployment | Docker (multi-stage) & Docker Compose | Reproducible local & optional cloud-profile containers | Phase 4 |
 
