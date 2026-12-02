@@ -1,0 +1,372 @@
+"""Evidence collection and cryptographic verification for Phase 6 review cases."""
+
+import hashlib
+import json
+import uuid
+from pathlib import PurePosixPath
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.database.models.acquisition import AcquiredSourceItem
+from app.database.models.project import Project
+from app.database.models.workflow_run import WorkflowRun
+from app.exporting.review_package_generator import ReviewPackageGenerator
+from app.reviews.exceptions import EvidenceIntegrityError, ReviewNotFoundError
+from app.reviews.models import VerifiedEvidenceBundle
+from app.storage import FileNotFoundStorageError, StorageService
+from app.storage.path_manager import workflow_artifact_prefix
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _safe_rel_path(rel_path: str) -> str:
+    clean = rel_path.replace("\\", "/").strip()
+    if not clean or clean.startswith("/") or ".." in PurePosixPath(clean).parts:
+        raise EvidenceIntegrityError(f"Unsafe relative artifact path in manifest: {rel_path!r}")
+    return clean
+
+
+class EvidenceCollector:
+    """Collects and verifies immutable export, quality, benchmark, and provenance evidence."""
+
+    def __init__(self, db: Session, storage: StorageService) -> None:
+        self._db = db
+        self._storage = storage
+
+    def collect(
+        self,
+        *,
+        project_id: uuid.UUID,
+        workflow_run_id: uuid.UUID,
+        export_version: int,
+    ) -> VerifiedEvidenceBundle:
+        """Load and verify all stored artifacts for an exact workflow export version."""
+        project = self._db.get(Project, project_id)
+        if project is None:
+            raise ReviewNotFoundError(f"Project {project_id} not found.")
+        run = self._db.get(WorkflowRun, workflow_run_id)
+        if run is None:
+            raise ReviewNotFoundError(f"WorkflowRun {workflow_run_id} not found.")
+        if run.project_id != project.id:
+            raise EvidenceIntegrityError(
+                f"WorkflowRun {workflow_run_id} does not belong to project {project_id}."
+            )
+
+        prefix = workflow_artifact_prefix(str(run.id))
+        version_dir = f"{prefix}07_packaging/v{export_version}"
+        manifest_path = f"{version_dir}/export_manifest.json"
+
+        try:
+            manifest_bytes = self._storage.read_file(project.slug, manifest_path)
+        except FileNotFoundStorageError as exc:
+            raise ReviewNotFoundError(
+                f"Export version v{export_version} manifest not found for workflow {run.id}."
+            ) from exc
+
+        manifest_checksum = _sha256_bytes(manifest_bytes)
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise EvidenceIntegrityError(
+                f"Corrupt export manifest at {manifest_path!r}: {exc}"
+            ) from exc
+
+        if not isinstance(manifest, dict):
+            raise EvidenceIntegrityError(f"Export manifest at {manifest_path!r} is not an object.")
+
+        if str(manifest.get("project_id", "")) != str(project.id):
+            raise EvidenceIntegrityError("Export manifest project_id mismatch.")
+        if str(manifest.get("workflow_id", "")) != str(run.id):
+            raise EvidenceIntegrityError("Export manifest workflow_id mismatch.")
+        if int(manifest.get("export_version", -1)) != export_version:
+            raise EvidenceIntegrityError("Export manifest export_version mismatch.")
+
+        integrity_errors: list[str] = []
+        missing_mandatory: list[str] = []
+
+        # Verify every exported file listed in manifest
+        raw_files = manifest.get("files") or []
+        if not isinstance(raw_files, list) or not raw_files:
+            integrity_errors.append("Export manifest contains no exported files.")
+
+        file_digest_pairs: list[tuple[str, str]] = []
+        exported_jsonl_paths: list[str] = []
+        for entry in raw_files:
+            if not isinstance(entry, dict):
+                integrity_errors.append("Malformed file entry in export manifest.")
+                continue
+            rel = _safe_rel_path(str(entry.get("relative_path") or ""))
+            expected_sha = str(entry.get("sha256_checksum") or "")
+            expected_size = int(entry.get("file_size") or 0)
+            try:
+                content = self._storage.read_file(project.slug, rel)
+            except FileNotFoundStorageError:
+                integrity_errors.append(f"Missing exported file: {rel}")
+                continue
+            actual_sha = _sha256_bytes(content)
+            if actual_sha != expected_sha:
+                integrity_errors.append(
+                    f"Checksum mismatch for {rel}: expected {expected_sha}, got {actual_sha}."
+                )
+            if len(content) != expected_size:
+                integrity_errors.append(
+                    f"Size mismatch for {rel}: expected {expected_size}, got {len(content)}."
+                )
+            file_digest_pairs.append((rel, actual_sha))
+            if rel.endswith(".jsonl"):
+                exported_jsonl_paths.append(rel)
+
+        dataset_checksum = _sha256_bytes(
+            json.dumps(sorted(file_digest_pairs), separators=(",", ":")).encode("utf-8")
+        )
+        export_digest = str(
+            manifest.get("export_spec_digest")
+            or _sha256_bytes(
+                json.dumps(
+                    {
+                        "manifest_checksum": manifest_checksum,
+                        "dataset_checksum": dataset_checksum,
+                        "export_version": export_version,
+                        "schema_id": manifest.get("schema_id"),
+                        "schema_version": manifest.get("schema_version"),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+        )
+
+        # Dataset card
+        card_ref = str(manifest.get("dataset_card_ref") or f"{version_dir}/README.md")
+        dataset_card_present = False
+        dataset_card_excerpt: str | None = None
+        try:
+            card_bytes = self._storage.read_file(project.slug, _safe_rel_path(card_ref))
+            dataset_card_present = len(card_bytes.strip()) > 0
+            dataset_card_excerpt = card_bytes.decode("utf-8", errors="replace")[:1000]
+        except FileNotFoundStorageError:
+            missing_mandatory.append("dataset_card")
+
+        # Schema summary
+        schema_summary: dict[str, Any] = {
+            "schema_id": manifest.get("schema_id"),
+            "schema_version": manifest.get("schema_version"),
+        }
+        schema_rel = f"{version_dir}/huggingface/schema.json"
+        try:
+            schema_bytes = self._storage.read_file(project.slug, schema_rel)
+            schema_summary["schema_definition"] = json.loads(schema_bytes.decode("utf-8"))
+        except (FileNotFoundStorageError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+        # Validation, deduplication, benchmark, split reports
+        output_summary = dict(run.output_summary or {})
+        validation_report = self._read_optional_report(
+            project.slug,
+            manifest.get("validation_report_ref"),
+            fallback=output_summary.get("validation_result"),
+            integrity_errors=integrity_errors,
+            label="validation_report",
+        )
+        if validation_report is None:
+            missing_mandatory.append("validation_report")
+
+        dedup_report = output_summary.get("deduplication_result")
+        benchmark_report = self._read_optional_report(
+            project.slug,
+            manifest.get("benchmark_report_ref"),
+            fallback=output_summary.get("benchmark_result"),
+            integrity_errors=integrity_errors,
+            label="benchmark_report",
+        )
+        split_report = None
+        if manifest.get("split_counts"):
+            split_report = {"split_counts": manifest.get("split_counts")}
+            if isinstance(benchmark_report, dict) and "leakage" in benchmark_report:
+                split_report["leakage"] = benchmark_report["leakage"]
+
+        # Provenance & acquired sources represented in this export
+        provenance_summary = dict(manifest.get("provenance_summary") or {})
+        raw_acq_ids: list[str] = []
+        for raw_id in list(run.acquired_source_item_ids or []) + list(
+            provenance_summary.get("acquired_source_item_ids") or []
+        ):
+            sid = str(raw_id).strip()
+            if sid and sid not in raw_acq_ids:
+                raw_acq_ids.append(sid)
+
+        acquired_sources: list[dict[str, Any]] = []
+        for sid in raw_acq_ids:
+            try:
+                item_uuid = uuid.UUID(sid)
+            except ValueError:
+                integrity_errors.append(f"Invalid acquired source item UUID: {sid!r}")
+                continue
+            item = self._db.get(AcquiredSourceItem, item_uuid)
+            if item is None:
+                integrity_errors.append(f"Missing acquired source item {sid} referenced by export.")
+                continue
+            if item.project_id != project.id:
+                integrity_errors.append(
+                    f"Cross-project acquired source item {sid} referenced by export."
+                )
+                continue
+            prov_verified = False
+            prov_error: str | None = None
+            if not item.provenance_path or not item.file_checksum:
+                prov_error = "Missing provenance_path or file_checksum."
+            else:
+                try:
+                    prov_bytes = self._storage.read_file(
+                        project.slug, _safe_rel_path(item.provenance_path)
+                    )
+                    prov_json = json.loads(prov_bytes.decode("utf-8"))
+                    if str(prov_json.get("sha256") or "") != item.file_checksum:
+                        prov_error = "Provenance SHA-256 does not match acquired asset checksum."
+                    else:
+                        prov_verified = True
+                except FileNotFoundStorageError:
+                    prov_error = f"Missing provenance file: {item.provenance_path}"
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    prov_error = f"Corrupt provenance file {item.provenance_path}: {exc}"
+
+            if prov_error:
+                integrity_errors.append(
+                    f"Provenance verification failed for {item.provider_item_id}: {prov_error}"
+                )
+
+            acquired_sources.append(
+                {
+                    "acquired_source_item_id": str(item.id),
+                    "acquisition_run_id": str(item.acquisition_run_id),
+                    "provider": item.provider,
+                    "provider_item_id": item.provider_item_id,
+                    "title": item.title,
+                    "creator": item.creator,
+                    "source_page_url": item.source_page_url,
+                    "original_media_url": item.original_media_url,
+                    "reported_license": (item.provenance_metadata or {}).get("reported_license_id"),
+                    "license_evidence_status": item.license_evidence_status,
+                    "provenance_path": item.provenance_path,
+                    "file_checksum": item.file_checksum,
+                    "provenance_verified": prov_verified,
+                    "provenance_error": prov_error,
+                }
+            )
+
+        # Inspect exported JSONL for synthetic vs upstream source dependency claims
+        synthetic_has_source_dependency = False
+        if exported_jsonl_paths:
+            try:
+                jsonl_bytes = self._storage.read_file(project.slug, exported_jsonl_paths[0])
+                for line in jsonl_bytes.decode("utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        has_dep = bool(
+                            rec.get("source_item_id")
+                            or rec.get("acquired_source_item_id")
+                            or rec.get("source_url")
+                            or rec.get("upstream_source")
+                        )
+                        if has_dep and not acquired_sources:
+                            synthetic_has_source_dependency = True
+                            break
+            except (FileNotFoundStorageError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+
+        synthetic_only = (
+            len(acquired_sources) == 0
+            and len(raw_acq_ids) == 0
+            and not synthetic_has_source_dependency
+        )
+
+        # ChatGPT review package & imported result / acceptance
+        review_pkg_checksum: str | None = None
+        pkg_zip_path = ReviewPackageGenerator.scoped_path(
+            str(run.id), ReviewPackageGenerator.PACKAGE_NAME, export_version=export_version
+        )
+        try:
+            pkg_bytes = self._storage.read_file(project.slug, pkg_zip_path)
+            review_pkg_checksum = _sha256_bytes(pkg_bytes)
+        except FileNotFoundStorageError:
+            pass
+
+        chatgpt_imported: dict[str, Any] | None = None
+        result_path = ReviewPackageGenerator.scoped_path(
+            str(run.id), ReviewPackageGenerator.RESULT_NAME, export_version=export_version
+        )
+        try:
+            res_bytes = self._storage.read_file(project.slug, result_path)
+            chatgpt_imported = json.loads(res_bytes.decode("utf-8"))
+        except (FileNotFoundStorageError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+        chatgpt_acceptance: dict[str, Any] | None = None
+        acc_path = ReviewPackageGenerator.scoped_path(
+            str(run.id), ReviewPackageGenerator.ACCEPTANCE_NAME, export_version=export_version
+        )
+        try:
+            acc_bytes = self._storage.read_file(project.slug, acc_path)
+            chatgpt_acceptance = json.loads(acc_bytes.decode("utf-8"))
+        except (FileNotFoundStorageError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+        integrity_verified = len(integrity_errors) == 0 and len(missing_mandatory) == 0
+
+        return VerifiedEvidenceBundle(
+            project_id=str(project.id),
+            project_slug=project.slug,
+            workflow_run_id=str(run.id),
+            export_version=export_version,
+            export_digest=export_digest,
+            manifest_path=manifest_path,
+            manifest_checksum=manifest_checksum,
+            dataset_checksum=dataset_checksum,
+            review_package_checksum=review_pkg_checksum,
+            integrity_verified=integrity_verified,
+            integrity_errors=integrity_errors,
+            missing_mandatory_reports=missing_mandatory,
+            export_manifest=manifest,
+            dataset_card_present=dataset_card_present,
+            dataset_card_excerpt=dataset_card_excerpt,
+            schema_summary=schema_summary,
+            validation_report=validation_report,
+            deduplication_report=dedup_report if isinstance(dedup_report, dict) else None,
+            benchmark_report=benchmark_report,
+            split_report=split_report,
+            provenance_summary=provenance_summary,
+            acquired_sources=acquired_sources,
+            synthetic_only=synthetic_only,
+            synthetic_has_source_dependency=synthetic_has_source_dependency,
+            chatgpt_review_imported=chatgpt_imported,
+            chatgpt_review_acceptance=chatgpt_acceptance,
+        )
+
+    def _read_optional_report(
+        self,
+        project_slug: str,
+        ref: Any,
+        *,
+        fallback: Any,
+        integrity_errors: list[str],
+        label: str,
+    ) -> dict[str, Any] | None:
+        if isinstance(ref, str) and ref.strip():
+            try:
+                raw = self._storage.read_file(project_slug, _safe_rel_path(ref))
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    return parsed
+            except FileNotFoundStorageError:
+                integrity_errors.append(f"Referenced {label} not found: {ref}")
+                return None
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                integrity_errors.append(f"Corrupt {label} at {ref}: {exc}")
+                return None
+        if isinstance(fallback, dict) and fallback:
+            return fallback
+        return None

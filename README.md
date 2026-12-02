@@ -2,7 +2,7 @@
 
 **ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
 
-> **Current Status:** Phase 5 — Data Acquisition & Provenance Engine (Openverse & Wikimedia Commons Discovery, SSRF-Safe Bounded Downloads, Local Tabular Import, Immutable Provenance Manifests & Conservative License Evidence; Local-First Default Preserved).
+> **Current Status:** Phase 6 — Human Review, Rights & Release Governance (Evidence-Bound Review Cases, Per-Source Commercial/Redistribution Rights, Deterministic 7-Gate Release Engine, Immutable Release Snapshots & Append-Only Audit History; Local-First Default Preserved).
 
 ## Architecture Overview
 
@@ -81,8 +81,11 @@ cp .env.example .env
 - [Export Formats](docs/exporting/EXPORT_FORMATS.md)
 - [Production Deployment & Cloud Readiness](docs/deployment/PRODUCTION_DEPLOYMENT.md)
 - [Data Acquisition & Provenance](docs/acquisition/DATA_ACQUISITION_AND_PROVENANCE.md)
+- [Review & Release Governance](docs/governance/REVIEW_AND_RELEASE_GOVERNANCE.md)
+- [Governance API Reference](docs/api/GOVERNANCE_API.md)
 - [Phase 4 Completion Report](docs/reports/PHASE_4_COMPLETION_REPORT.md)
 - [Phase 5 Completion Report](docs/reports/PHASE_5_COMPLETION_REPORT.md)
+- [Phase 6 Completion Report](docs/reports/PHASE_6_COMPLETION_REPORT.md)
 - [Dataset Cards](docs/exporting/DATASET_CARDS.md)
 - [ChatGPT Review Package](docs/exporting/CHATGPT_REVIEW_PACKAGE.md)
 - [Phase 0 Completion Report](docs/reports/PHASE_0_COMPLETION_REPORT.md)

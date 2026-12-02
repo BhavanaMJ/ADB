@@ -13,6 +13,7 @@ from app.api.artifacts import router as artifacts_router
 from app.api.health import router as health_router
 from app.api.llm import router as llm_router
 from app.api.projects import router as projects_router
+from app.api.reviews import router as reviews_router
 from app.api.workflows import router as workflows_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger, request_id_var, sanitize_request_id
@@ -164,6 +165,7 @@ def create_app(
     application.include_router(workflows_router, prefix="/api/v1")
     application.include_router(artifacts_router, prefix="/api/v1")
     application.include_router(acquisition_router, prefix="/api/v1")
+    application.include_router(reviews_router, prefix="/api/v1")
     return application
 
 

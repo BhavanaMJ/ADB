@@ -568,3 +568,172 @@ export interface LocalImportReport {
   commercial_ready: boolean;
   release_ready: boolean;
 }
+
+export type IntendedUse =
+  | "internal_evaluation"
+  | "non_commercial_research"
+  | "commercial_use"
+  | "redistribution";
+
+export type GateStatus = "passed" | "blocked" | "needs_review" | "not_applicable";
+export type QualityDecisionValue =
+  | "approved"
+  | "changes_requested"
+  | "rejected"
+  | "not_applicable";
+export type RightsDecisionValue =
+  | "pending"
+  | "approved_with_conditions"
+  | "restricted"
+  | "rejected"
+  | "uncertain";
+
+export interface RightsReviewEntry {
+  id: string;
+  review_case_id: string;
+  acquired_source_item_id: string;
+  provider: string;
+  provider_item_id: string;
+  source_url: string | null;
+  recorded_creator: string | null;
+  reported_license: string | null;
+  license_evidence_status: string;
+  commercial_use_decision: RightsDecisionValue;
+  redistribution_decision: RightsDecisionValue;
+  attribution_requirements: string | null;
+  evidence_references: string[];
+  operator_id: string | null;
+  rationale: string | null;
+  reviewed_at: string | null;
+}
+
+export interface ReviewDecisionEntry {
+  id: string;
+  review_case_id: string;
+  decision_category: string;
+  decision: string;
+  operator_id: string;
+  rationale: string;
+  evidence_references: string[];
+  export_version: number;
+  export_digest: string;
+  created_at: string;
+}
+
+export interface ReviewCase {
+  id: string;
+  project_id: string;
+  workflow_run_id: string;
+  export_version: number;
+  export_digest: string;
+  manifest_checksum: string;
+  dataset_checksum: string;
+  review_package_checksum: string | null;
+  intended_use: IntendedUse;
+  review_status: string;
+  quality_review_status: string;
+  rights_review_status: string;
+  overall_approval_status: string;
+  assigned_reviewer: string | null;
+  review_summary: Record<string, unknown>;
+  blockers: string[];
+  decisions: ReviewDecisionEntry[];
+  rights_reviews: RightsReviewEntry[];
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface VerifiedEvidenceBundle {
+  project_id: string;
+  project_slug: string;
+  workflow_run_id: string;
+  export_version: number;
+  export_digest: string;
+  manifest_path: string;
+  manifest_checksum: string;
+  dataset_checksum: string;
+  review_package_checksum: string | null;
+  integrity_verified: boolean;
+  integrity_errors: string[];
+  missing_mandatory_reports: string[];
+  export_manifest: Record<string, unknown>;
+  dataset_card_present: boolean;
+  dataset_card_excerpt: string | null;
+  schema_summary: Record<string, unknown>;
+  validation_report: Record<string, unknown> | null;
+  deduplication_report: Record<string, unknown> | null;
+  benchmark_report: Record<string, unknown> | null;
+  split_report: Record<string, unknown> | null;
+  provenance_summary: Record<string, unknown>;
+  acquired_sources: Array<Record<string, unknown>>;
+  synthetic_only: boolean;
+  synthetic_has_source_dependency: boolean;
+  chatgpt_review_imported: Record<string, unknown> | null;
+  chatgpt_review_acceptance: Record<string, unknown> | null;
+}
+
+export interface GateResult {
+  gate_name: string;
+  status: GateStatus;
+  reasons: string[];
+  evidence_references: string[];
+  export_version: number;
+  export_digest: string;
+  evaluated_at: string;
+}
+
+export interface GateEvaluationResponse {
+  review_case_id: string;
+  project_id: string;
+  workflow_run_id: string;
+  export_version: number;
+  export_digest: string;
+  intended_use: IntendedUse;
+  release_eligible: boolean;
+  blocking_reasons: string[];
+  gates: GateResult[];
+  evaluated_at: string;
+  disclaimer: string;
+}
+
+export interface ReleaseRecord {
+  id: string;
+  project_id: string;
+  workflow_run_id: string;
+  review_case_id: string;
+  export_version: number;
+  export_digest: string;
+  intended_use: IntendedUse;
+  release_decision: "approved" | "withdrawn";
+  quality_gate_result: string;
+  rights_gate_result: string;
+  provenance_gate_result: string;
+  gate_results: Record<string, unknown>;
+  approval_evidence: Record<string, unknown>;
+  operator_id: string;
+  rationale: string;
+  snapshot_path: string;
+  snapshot_sha256: string;
+  snapshot_integrity_verified: boolean;
+  snapshot_integrity_error: string | null;
+  withdrawn_at: string | null;
+  withdrawn_by: string | null;
+  withdrawal_reason: string | null;
+  created_at: string;
+  disclaimer: string;
+}
+
+export interface AuditEventEntry {
+  id: string;
+  review_case_id: string | null;
+  release_record_id: string | null;
+  event_type: string;
+  actor_id: string;
+  previous_status: string | null;
+  new_status: string | null;
+  reason: string;
+  evidence_references: string[];
+  request_id: string | null;
+  created_at: string;
+}

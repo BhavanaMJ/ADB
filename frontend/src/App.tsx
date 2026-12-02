@@ -6,6 +6,7 @@ import { ArtifactExplorerPanel } from "./components/ArtifactExplorerPanel";
 import { BenchmarkDashboardPanel } from "./components/BenchmarkDashboardPanel";
 import { CreateProjectForm } from "./components/CreateProjectForm";
 import { ExportDashboardPanel } from "./components/ExportDashboardPanel";
+import { GovernancePanel } from "./components/GovernancePanel";
 import { ProjectDetails } from "./components/ProjectDetails";
 import { ProjectList } from "./components/ProjectList";
 import { ProviderStatusPanel } from "./components/ProviderStatusPanel";
@@ -410,6 +411,11 @@ export function App() {
                   onSelectExportVersion={handleSelectExportVersion}
                   onImportReviewResult={handleImportReviewResult}
                   onAcceptReviewResult={handleAcceptReviewResult}
+                />
+                <GovernancePanel
+                  projectId={selectedProject.id}
+                  workflows={workflows}
+                  activeWorkflowId={activeWorkflowDetail?.id ?? null}
                 />
                 <ArtifactExplorerPanel
                   artifacts={artifacts}

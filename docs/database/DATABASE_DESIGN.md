@@ -33,3 +33,4 @@ Stores configurable model registry entries for `OPENROUTER` and `OLLAMA`.
 Alembic is configured in `backend/alembic.ini` and `backend/app/database/migrations/env.py` with `render_as_batch=True` for SQLite and `render_as_batch=False` for PostgreSQL. `create_db_engine()` supports SQLite (default, `PRAGMA foreign_keys=ON`) and optional PostgreSQL (`postgresql+psycopg://` with connection pooling). Note: LangGraph workflow checkpoints (`AsyncSqliteSaver`) remain SQLite-only in Phase 4, and unsupported production DB/checkpoint combinations are rejected at startup.
 
 - Initial revision: `4a5b40d98594_initial_schema.py`.
+- Phase 6 governance revision: `4e24ab0453bf_add_phase_6_review_and_release_.py` adding `review_cases`, `review_decisions`, `rights_reviews`, `release_records` (with unique constraint on `(project_id, workflow_run_id, export_version, export_digest, intended_use)`), and append-only `governance_audit_events`.

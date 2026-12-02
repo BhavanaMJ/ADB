@@ -27,6 +27,14 @@ import type {
   AcquiredSourceItem,
   ProvenanceRecord,
   LocalImportReport,
+  IntendedUse,
+  QualityDecisionValue,
+  RightsDecisionValue,
+  ReviewCase,
+  VerifiedEvidenceBundle,
+  GateEvaluationResponse,
+  ReleaseRecord,
+  AuditEventEntry,
 } from "../types/api";
 
 const API_BASE_URL =
@@ -303,5 +311,129 @@ export const apiClient = {
         body: JSON.stringify(payload),
       }
     );
+  },
+
+  createReviewCase(payload: {
+    project_id: string;
+    workflow_run_id: string;
+    export_version: number;
+    intended_use: IntendedUse;
+    operator_id: string;
+    assigned_reviewer?: string;
+    force_new_cycle?: boolean;
+  }): Promise<ReviewCase> {
+    return request<ReviewCase>("/api/v1/reviews", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listReviewCases(params?: {
+    project_id?: string;
+    workflow_run_id?: string;
+    review_status?: string;
+  }): Promise<ReviewCase[]> {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.workflow_run_id) qs.set("workflow_run_id", params.workflow_run_id);
+    if (params?.review_status) qs.set("review_status", params.review_status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ReviewCase[]>(`/api/v1/reviews${suffix}`);
+  },
+
+  getReviewEvidence(reviewId: string): Promise<VerifiedEvidenceBundle> {
+    return request<VerifiedEvidenceBundle>(`/api/v1/reviews/${reviewId}/evidence`);
+  },
+
+  recordQualityDecision(
+    reviewId: string,
+    payload: {
+      operator_id: string;
+      decision: QualityDecisionValue;
+      rationale: string;
+      evidence_references?: string[];
+    }
+  ): Promise<ReviewCase> {
+    return request<ReviewCase>(`/api/v1/reviews/${reviewId}/quality-decision`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  recordRightsDecisions(
+    reviewId: string,
+    payload: {
+      operator_id: string;
+      decisions: Array<{
+        acquired_source_item_id: string;
+        commercial_use_decision: RightsDecisionValue;
+        redistribution_decision: RightsDecisionValue;
+        attribution_requirements?: string | null;
+        rationale: string;
+      }>;
+    }
+  ): Promise<ReviewCase> {
+    return request<ReviewCase>(`/api/v1/reviews/${reviewId}/rights-decisions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  recordChatGPTFindingDisposition(
+    reviewId: string,
+    payload: {
+      operator_id: string;
+      finding_index: number;
+      disposition: "accepted" | "rejected" | "changes_requested";
+      rationale: string;
+    }
+  ): Promise<ReviewCase> {
+    return request<ReviewCase>(`/api/v1/reviews/${reviewId}/chatgpt-dispositions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  evaluateReleaseGates(reviewId: string): Promise<GateEvaluationResponse> {
+    return request<GateEvaluationResponse>(`/api/v1/reviews/${reviewId}/gates`);
+  },
+
+  approveRelease(
+    reviewId: string,
+    payload: {
+      operator_id: string;
+      rationale: string;
+      confirm_legal_disclaimer_acknowledged?: boolean;
+    }
+  ): Promise<ReleaseRecord> {
+    return request<ReleaseRecord>(`/api/v1/reviews/${reviewId}/release-approval`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listReleases(params?: {
+    project_id?: string;
+    workflow_run_id?: string;
+  }): Promise<ReleaseRecord[]> {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.workflow_run_id) qs.set("workflow_run_id", params.workflow_run_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ReleaseRecord[]>(`/api/v1/releases${suffix}`);
+  },
+
+  withdrawRelease(
+    releaseId: string,
+    payload: { operator_id: string; reason: string }
+  ): Promise<ReleaseRecord> {
+    return request<ReleaseRecord>(`/api/v1/releases/${releaseId}/withdraw`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getReviewAuditHistory(reviewId: string): Promise<AuditEventEntry[]> {
+    return request<AuditEventEntry[]>(`/api/v1/reviews/${reviewId}/audit`);
   },
 };

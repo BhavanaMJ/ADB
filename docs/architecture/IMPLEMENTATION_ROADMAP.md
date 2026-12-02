@@ -33,3 +33,9 @@
 - SSRF-protected bounded streaming downloads (`SafeHttpDownloader` with HTTPS enforcement, allowlisted hosts, DNS IP validation, redirect validation, MIME/size/SHA-256 verification).
 - SQLite `AcquisitionRun` & `AcquiredSourceItem` models (`3d0fbcbb2395`), immutable provenance manifests (`01_research/acquisitions/{run_id}/`), conservative license evidence (`commercial_ready=false`, `release_ready=false`, `rights_review_required=true`), Researcher/Synthesizer provenance separation, and React `AcquisitionPanel`.
 
+## Phase 6 — Human Review, Rights & Release Governance (Completed)
+- Dedicated `app/reviews/` subsystem with `ReviewCase`, `ReviewDecision`, `RightsReview`, `ReleaseRecord`, and append-only `AuditEvent` models (`4e24ab0453bf`).
+- Cryptographic `EvidenceCollector` verifying export manifests, file SHA-256 checksums, validation/benchmark reports, ChatGPT review results, and export-referenced source provenance.
+- Deterministic 7-gate `ReleaseGateEngine` separating quality, provenance, commercial-use, redistribution, attribution, and human approval by intended use.
+- Immutable canonical release snapshots (`08_governance/releases/v{N}/`), non-destructive withdrawal, FastAPI `/api/v1/reviews` & `/api/v1/releases` endpoints, and React `GovernancePanel`.
+
