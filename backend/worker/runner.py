@@ -1,8 +1,9 @@
-"""Durable background worker with lease-loss propagation, callback & checkpoint fencing."""
+"""Durable background worker with atomic SQLite checkpoint fencing and lease recovery."""
 
 import asyncio
+import json
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,11 +11,13 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    get_checkpoint_metadata,
 )
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy.orm import Session, sessionmaker
@@ -32,23 +35,69 @@ from app.workflows import WorkflowGraphState, build_dataset_workflow_graph
 
 logger = get_logger(__name__)
 
+FENCE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_fences (
+    thread_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL
+)
+"""
+
 
 class LeaseLostError(Exception):
-    """Raised when a worker loses lease ownership during active workflow execution."""
+    """Raised when a worker loses lease ownership or fencing generation."""
+
+
+async def ensure_fence_table(saver: AsyncSqliteSaver) -> None:
+    """Ensure the workflow_fences table exists in the checkpoint SQLite database."""
+    await saver.setup()
+    async with saver.lock:
+        await saver.conn.execute("PRAGMA busy_timeout = 5000")
+        await saver.conn.execute(FENCE_TABLE_SQL)
+        await saver.conn.commit()
+
+
+async def advance_fencing_generation(saver: AsyncSqliteSaver, thread_id: str) -> int:
+    """Atomically increment and return the fencing generation for a workflow thread."""
+    await ensure_fence_table(saver)
+    async with saver.lock:
+        await saver.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await saver.conn.execute(
+                """
+                INSERT INTO workflow_fences (thread_id, generation)
+                VALUES (?, 1)
+                ON CONFLICT(thread_id) DO UPDATE
+                SET generation = workflow_fences.generation + 1
+                RETURNING generation
+                """,
+                (thread_id,),
+            )
+            row = await cursor.fetchone()
+            await saver.conn.commit()
+        except Exception:
+            await saver.conn.rollback()
+            raise
+    if row is None:
+        raise RuntimeError(f"Failed to advance fencing generation for thread_id={thread_id!r}")
+    return int(row[0])
 
 
 class FencedCheckpointSaver(BaseCheckpointSaver[Any]):
-    """Checkpoint saver proxy that blocks checkpoint writes once lease ownership is lost."""
+    """Checkpoint saver enforcing atomic generation verification inside SQLite transactions."""
 
     def __init__(
         self,
-        inner: BaseCheckpointSaver[Any],
+        inner: AsyncSqliteSaver,
         *,
-        ensure_owned: Callable[[], bool],
+        expected_generation: int,
+        ensure_owned: Callable[[], bool] | None = None,
+        before_atomic_write: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(serde=inner.serde)
         self._inner = inner
+        self._expected_generation = expected_generation
         self._ensure_owned = ensure_owned
+        self._before_atomic_write = before_atomic_write
 
     def get_next_version(self, current: str | None, channel: None) -> str:
         return str(self._inner.get_next_version(current, channel))
@@ -67,6 +116,20 @@ class FencedCheckpointSaver(BaseCheckpointSaver[Any]):
         async for item in self._inner.alist(config, filter=filter, before=before, limit=limit):
             yield item
 
+    async def _verify_generation_in_tx(self, thread_id: str) -> None:
+        """Verify fencing generation inside an active BEGIN IMMEDIATE transaction."""
+        cursor = await self._inner.conn.execute(
+            "SELECT generation FROM workflow_fences WHERE thread_id = ?",
+            (thread_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None or int(row[0]) != self._expected_generation:
+            current = int(row[0]) if row is not None else None
+            raise LeaseLostError(
+                f"Stale fencing generation for thread_id={thread_id!r}: "
+                f"expected={self._expected_generation} actual={current}"
+            )
+
     async def aput(
         self,
         config: RunnableConfig,
@@ -74,9 +137,49 @@ class FencedCheckpointSaver(BaseCheckpointSaver[Any]):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        if not self._ensure_owned():
+        if self._ensure_owned is not None and not self._ensure_owned():
             raise LeaseLostError("Cannot write checkpoint: worker lease lost")
-        return await self._inner.aput(config, checkpoint, metadata, new_versions)
+        if self._before_atomic_write is not None:
+            await self._before_atomic_write()
+
+        await ensure_fence_table(self._inner)
+        thread_id = str(config["configurable"]["thread_id"])
+        checkpoint_ns = str(config["configurable"]["checkpoint_ns"])
+        type_, serialized_checkpoint = self._inner.serde.dumps_typed(checkpoint)
+        serialized_metadata = json.dumps(
+            get_checkpoint_metadata(config, metadata), ensure_ascii=False
+        ).encode("utf-8", "ignore")
+
+        async with self._inner.lock:
+            await self._inner.conn.execute("BEGIN IMMEDIATE")
+            try:
+                await self._verify_generation_in_tx(thread_id)
+                await self._inner.conn.execute(
+                    "INSERT OR REPLACE INTO checkpoints "
+                    "(thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, "
+                    "type, checkpoint, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        thread_id,
+                        checkpoint_ns,
+                        checkpoint["id"],
+                        config["configurable"].get("checkpoint_id"),
+                        type_,
+                        serialized_checkpoint,
+                        serialized_metadata,
+                    ),
+                )
+                await self._inner.conn.commit()
+            except Exception:
+                await self._inner.conn.rollback()
+                raise
+
+        return {
+            "configurable": {
+                "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "checkpoint_id": checkpoint["id"],
+            }
+        }
 
     async def aput_writes(
         self,
@@ -85,13 +188,53 @@ class FencedCheckpointSaver(BaseCheckpointSaver[Any]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        if not self._ensure_owned():
+        if self._ensure_owned is not None and not self._ensure_owned():
             raise LeaseLostError("Cannot write checkpoint writes: worker lease lost")
-        await self._inner.aput_writes(config, writes, task_id, task_path=task_path)
+        if self._before_atomic_write is not None:
+            await self._before_atomic_write()
+
+        await ensure_fence_table(self._inner)
+        thread_id = str(config["configurable"]["thread_id"])
+        checkpoint_ns = str(config["configurable"]["checkpoint_ns"])
+        checkpoint_id = str(config["configurable"]["checkpoint_id"])
+        query = (
+            "INSERT OR REPLACE INTO writes "
+            "(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            if all(w[0] in WRITES_IDX_MAP for w in writes)
+            else "INSERT OR IGNORE INTO writes "
+            "(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+
+        async with self._inner.lock:
+            await self._inner.conn.execute("BEGIN IMMEDIATE")
+            try:
+                await self._verify_generation_in_tx(thread_id)
+                async with self._inner.conn.cursor() as cur:
+                    await cur.executemany(
+                        query,
+                        [
+                            (
+                                thread_id,
+                                checkpoint_ns,
+                                checkpoint_id,
+                                task_id,
+                                WRITES_IDX_MAP.get(channel, idx),
+                                channel,
+                                *self._inner.serde.dumps_typed(value),
+                            )
+                            for idx, (channel, value) in enumerate(writes)
+                        ],
+                    )
+                await self._inner.conn.commit()
+            except Exception:
+                await self._inner.conn.rollback()
+                raise
 
 
 class WorkflowWorker:
-    """Durable async background worker with lease-based ownership and execution fencing."""
+    """Durable async background worker with lease ownership and atomic checkpoint fencing."""
 
     def __init__(
         self,
@@ -183,15 +326,19 @@ class WorkflowWorker:
         return True
 
     async def recover_on_startup(self) -> None:
-        """Inspect only expired RUNNING workflows; never touch workflows with active leases."""
+        """Revoke old fencing generations first, then reclaim expired workflows."""
         self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
         async with AsyncSqliteSaver.from_conn_string(str(self._checkpoint_db_path)) as checkpointer:
+            await ensure_fence_table(checkpointer)
             with self._session_factory() as db:
                 repo = WorkflowRepository(db)
                 expired = repo.list_expired_running()
                 recovered_count = 0
                 for run in expired:
                     expected_owner = run.worker_id
+                    # Step 1: Atomically revoke the old execution's fencing generation FIRST.
+                    await advance_fencing_generation(checkpointer, str(run.id))
+
                     if run.cancellation_requested:
                         if repo.reclaim_expired_workflow(
                             run.id,
@@ -434,7 +581,7 @@ class WorkflowWorker:
         *,
         already_claimed: bool = False,
     ) -> None:
-        """Execute or resume a persisted WorkflowRun with immediate lease-loss fencing."""
+        """Execute or resume a persisted WorkflowRun with atomic checkpoint fencing."""
         with self._session_factory() as db:
             repo = WorkflowRepository(db)
             run = repo.get_by_id(workflow_run_id)
@@ -566,8 +713,12 @@ class WorkflowWorker:
             async with AsyncSqliteSaver.from_conn_string(
                 str(self._checkpoint_db_path)
             ) as raw_checkpointer:
+                generation = await advance_fencing_generation(
+                    raw_checkpointer, str(workflow_run_id)
+                )
                 fenced_checkpointer = FencedCheckpointSaver(
                     raw_checkpointer,
+                    expected_generation=generation,
                     ensure_owned=_ensure_owned,
                 )
                 graph = build_dataset_workflow_graph(

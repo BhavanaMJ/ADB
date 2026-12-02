@@ -82,10 +82,10 @@ Added `AgentRegistryPanel.tsx` and `WorkflowPanel.tsx` plus typed client methods
 Executed `./scripts/verify.sh` — all 6 stages passed:
 - `ruff check app worker tests`: `All checks passed!`
 - `mypy app worker` (strict): `Success: no issues found in 79 source files`
-- `pytest -v`: **39 passed** in 3.89s
+- `pytest -v`: **40 passed** in 4.42s
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): `Test Files 1 passed (1)`, `Tests 3 passed (3)`
-- `npm run build` (`tsc -b && vite build`): `built in 461ms`
+- `npm run build` (`tsc -b && vite build`): `built in 509ms`
 
 ---
 
@@ -124,15 +124,16 @@ Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upg
 ### Updated Verification Results
 - `ruff check app worker tests`: `All checks passed!`
 - `mypy app worker` (strict): `Success: no issues found in 79 source files`
-- `pytest -v`: **39 passed** in 3.89s
+- `pytest -v`: **40 passed** in 4.42s
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): **3 passed**
-- `npm run build` (`tsc -b && vite build`): `built in 461ms`
+- `npm run build` (`tsc -b && vite build`): `built in 509ms`
 
 ---
 
-## 13. Final Worker Recovery & Execution Fencing Corrections
+## 13. Final Worker Recovery & Atomic Checkpoint Fencing
 
 - Added `worker_id`, `lease_expires_at`, and `heartbeat_at` to `workflow_runs` via migration `fe8f8eb594e1_add_worker_lease_fields_to_workflow_runs.py`.
-- Implemented atomic lease assignment (`claim_pending_workflow`), periodic lease renewal (`renew_lease` / `_lease_renewal_loop`), immediate `lease_lost_event` cancellation of `graph_task`, atomic DB callback fencing (`add_agent_run_if_owned`, `add_event_if_owned`), `FencedCheckpointSaver` blocking stale checkpoint writes, and lease-expiry-checked finalization (`complete_owned_workflow`, `fail_owned_workflow`).
-- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing` and `test_active_execution_lease_loss_cancels_graph_and_fences_callbacks` (Tests A–E).
+- Implemented atomic lease assignment (`claim_pending_workflow`), periodic lease renewal (`renew_lease` / `_lease_renewal_loop`), immediate `lease_lost_event` cancellation of `graph_task`, atomic DB callback fencing (`add_agent_run_if_owned`, `add_event_if_owned`), and lease-expiry-checked finalization (`complete_owned_workflow`, `fail_owned_workflow`).
+- Implemented atomic `workflow_fences` generation verification inside `FencedCheckpointSaver.aput()` and `aput_writes()` (`BEGIN IMMEDIATE` transaction in `adb_checkpoints.sqlite`), with `recover_on_startup()` revoking the old generation before reclaiming in `adb.db`.
+- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing`, `test_active_execution_lease_loss_cancels_graph_and_fences_callbacks`, and `test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery`.

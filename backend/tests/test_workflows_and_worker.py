@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 
 import httpx
+import pytest
 from sqlalchemy.orm import sessionmaker
 
 from app.agents import AgentExecutionContext
@@ -776,3 +777,196 @@ async def test_active_execution_lease_loss_cancels_graph_and_fences_callbacks(
         assert not any(
             e.message == "planner -> researcher (stale)" for e in repo.list_events(run_id)
         )
+
+
+async def test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tests A, B, C, D: atomic checkpoint fencing blocks TOCTOU races & crash during reclaim."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    from worker.runner import FencedCheckpointSaver, LeaseLostError, advance_fencing_generation
+
+    ckpt_path = tmp_path / "atomic_fence_ckpt.sqlite"
+    thread_id = str(uuid.uuid4())
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        gen1 = await advance_fencing_generation(raw_saver, thread_id)
+        assert gen1 == 1
+
+        saver_a = FencedCheckpointSaver(raw_saver, expected_generation=gen1)
+        cp1 = empty_checkpoint()
+        cp1["id"] = "cp-1"
+        base_cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        await saver_a.aput(base_cfg, cp1, {"source": "loop", "step": 1, "parents": {}}, {})
+
+        # Test A: Pause Worker A after ensure_owned() but before BEGIN IMMEDIATE in aput()
+        entered_put = asyncio.Event()
+        release_put = asyncio.Event()
+
+        async def pause_before_write() -> None:
+            entered_put.set()
+            await release_put.wait()
+
+        paused_saver_a = FencedCheckpointSaver(
+            raw_saver,
+            expected_generation=gen1,
+            ensure_owned=lambda: True,
+            before_atomic_write=pause_before_write,
+        )
+        cp2 = empty_checkpoint()
+        cp2["id"] = "cp-2-stale"
+        put_task = asyncio.create_task(
+            paused_saver_a.aput(base_cfg, cp2, {"source": "loop", "step": 2, "parents": {}}, {})
+        )
+        await asyncio.wait_for(entered_put.wait(), timeout=2.0)
+
+        # Worker B reclaims and advances fencing generation while Worker A is paused
+        gen2 = await advance_fencing_generation(raw_saver, thread_id)
+        assert gen2 == 2
+        release_put.set()
+
+        with pytest.raises(LeaseLostError):
+            await put_task
+
+        preserved = await raw_saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+        assert preserved is not None
+        assert preserved.checkpoint["id"] == "cp-1"
+
+        # Test B: Repeat TOCTOU race for aput_writes()
+        entered_writes = asyncio.Event()
+        release_writes = asyncio.Event()
+
+        async def pause_before_writes() -> None:
+            entered_writes.set()
+            await release_writes.wait()
+
+        paused_writes_a = FencedCheckpointSaver(
+            raw_saver,
+            expected_generation=gen2,
+            ensure_owned=lambda: True,
+            before_atomic_write=pause_before_writes,
+        )
+        cp1_cfg = {
+            "configurable": {"thread_id": thread_id, "checkpoint_ns": "", "checkpoint_id": "cp-1"}
+        }
+        writes_task = asyncio.create_task(
+            paused_writes_a.aput_writes(cp1_cfg, [("stale_chan", "bad_val")], "task-stale")
+        )
+        await asyncio.wait_for(entered_writes.wait(), timeout=2.0)
+
+        gen3 = await advance_fencing_generation(raw_saver, thread_id)
+        assert gen3 == 3
+        release_writes.set()
+
+        with pytest.raises(LeaseLostError):
+            await writes_task
+
+        preserved_after_writes = await raw_saver.aget_tuple(
+            {"configurable": {"thread_id": thread_id}}
+        )
+        assert preserved_after_writes is not None
+        assert not preserved_after_writes.pending_writes
+
+        # Test C: New owner with gen3 can write & resume from preserved checkpoint
+        saver_b = FencedCheckpointSaver(raw_saver, expected_generation=gen3)
+        cp3 = empty_checkpoint()
+        cp3["id"] = "cp-3-owner-b"
+        await saver_b.aput(cp1_cfg, cp3, {"source": "loop", "step": 3, "parents": {}}, {})
+        latest = await raw_saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+        assert latest is not None
+        assert latest.checkpoint["id"] == "cp-3-owner-b"
+
+    # Test D: Crash during reclamation leaves old generation revoked & workflow recoverable
+    db_url = f"sqlite:///{tmp_path / 'crash_reclaim.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    base_settings = Settings()
+    settings = Settings(
+        adb_workspace_root=base_settings.adb_workspace_root,
+        projects_dir=str(projects_dir),
+        database_url=db_url,
+        default_local_model="llama3.1:8b",
+    )
+
+    with session_factory() as db:
+        proj = ProjectService(
+            db=db, storage=StorageService(LocalStorage(projects_dir))
+        ).create_project(ProjectCreateRequest(name="Crash Proj", category="qa"))
+        spec = ProjectService(
+            db=db, storage=StorageService(LocalStorage(projects_dir))
+        ).create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="CrashQA",
+                dataset_type="qa-pairs",
+                description="Crash reclaim",
+                target_size=1,
+            ),
+        )
+        run = WorkflowRepository(db).create_workflow_run(
+            project_id=proj.id, specification_id=spec.id
+        )
+        run.status = WorkflowStatus.RUNNING
+        run.worker_id = "old-worker"
+        run.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        db.commit()
+        crash_run_id = run.id
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        old_gen = await advance_fencing_generation(raw_saver, str(crash_run_id))
+        cp_init = empty_checkpoint()
+        cp_init["id"] = "cp-init"
+        await FencedCheckpointSaver(raw_saver, expected_generation=old_gen).aput(
+            {"configurable": {"thread_id": str(crash_run_id), "checkpoint_ns": ""}},
+            cp_init,
+            {"source": "loop", "step": 1, "parents": {}},
+            {},
+        )
+
+    def crash_reclaim(*_args: object, **_kwargs: object) -> bool:
+        raise RuntimeError("simulated crash during reclaim")
+
+    monkeypatch.setattr(WorkflowRepository, "reclaim_expired_workflow", crash_reclaim)
+    worker_crash = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-crash",
+    )
+    with pytest.raises(RuntimeError, match="simulated crash during reclaim"):
+        await worker_crash.recover_on_startup()
+
+    # Old generation was already revoked before the crash!
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        with pytest.raises(LeaseLostError):
+            await FencedCheckpointSaver(raw_saver, expected_generation=old_gen).aput(
+                {"configurable": {"thread_id": str(crash_run_id), "checkpoint_ns": ""}},
+                empty_checkpoint(),
+                {"source": "loop", "step": 2, "parents": {}},
+                {},
+            )
+
+    # Undo crash and recover cleanly; only one worker can claim after recovery
+    monkeypatch.undo()
+    await worker_crash.recover_on_startup()
+    worker_rival = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-rival",
+    )
+    claim1 = worker_crash.claim_next_pending()
+    claim2 = worker_rival.claim_next_pending()
+    assert claim1 == crash_run_id
+    assert claim2 is None
