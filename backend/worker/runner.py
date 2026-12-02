@@ -392,11 +392,13 @@ class WorkflowWorker:
         expected_worker_id: str | None,
         cancellation_requested: bool = False,
         current_stage: str | None = None,
+        max_generation_retries: int = 3,
         before_claim_recovery: Callable[[], Awaitable[None]] | None = None,
         before_advance_generation: Callable[[], Awaitable[None]] | None = None,
+        before_retry_advance_generation: Callable[[], Awaitable[None]] | None = None,
         before_finalize_recovery: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
-        """Capture generation, claim recovery, compare-and-advance, and atomically finalize."""
+        """Capture generation, claim recovery, compare-and-advance (with owned retry), finalize."""
         del cancellation_requested  # Authoritative live cancellation is enforced in SQLite.
         expected_gen = await get_fencing_generation(checkpointer, str(workflow_run_id))
 
@@ -426,15 +428,63 @@ class WorkflowWorker:
             await before_advance_generation()
 
         # Compare-and-advance prevents a stale recovery lease from invalidating a newer owner.
+        # If a valid recovery owner hits a mismatch, revalidate ownership before retrying.
+        advanced = False
         try:
             await compare_and_advance_fencing_generation(
                 checkpointer,
                 str(workflow_run_id),
                 expected_generation=expected_gen,
             )
+            advanced = True
         except LeaseLostError:
+            for retry_attempt in range(1, max_generation_retries + 1):
+                if before_retry_advance_generation is not None:
+                    await before_retry_advance_generation()
+
+                with self._session_factory() as retry_db:
+                    retry_repo = WorkflowRepository(retry_db)
+                    still_owns_recovery = retry_repo.verify_and_touch_recovery_ownership(
+                        workflow_run_id,
+                        recovery_worker_id=self._worker_id,
+                        recovery_lease_seconds=self._lease_duration,
+                    )
+                    if still_owns_recovery:
+                        retry_db.commit()
+
+                if not still_owns_recovery:
+                    logger.warning(
+                        "Aborted stale recovery generation retry workflow_run_id=%s "
+                        "worker_id=%s attempt=%s",
+                        workflow_run_id,
+                        self._worker_id,
+                        retry_attempt,
+                    )
+                    return False
+
+                latest_gen = await get_fencing_generation(checkpointer, str(workflow_run_id))
+                try:
+                    await compare_and_advance_fencing_generation(
+                        checkpointer,
+                        str(workflow_run_id),
+                        expected_generation=latest_gen,
+                    )
+                    advanced = True
+                    break
+                except LeaseLostError:
+                    logger.warning(
+                        "Recovery generation conflict on retry %s/%s workflow_run_id=%s "
+                        "worker_id=%s",
+                        retry_attempt,
+                        max_generation_retries,
+                        workflow_run_id,
+                        self._worker_id,
+                    )
+
+        if not advanced:
             logger.warning(
-                "Aborted stale recovery generation advance workflow_run_id=%s worker_id=%s",
+                "Aborted recovery after exhausting generation retries workflow_run_id=%s "
+                "worker_id=%s",
                 workflow_run_id,
                 self._worker_id,
             )

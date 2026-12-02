@@ -124,7 +124,7 @@ Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upg
 ### Updated Verification Results
 - `ruff check app worker tests`: `All checks passed!`
 - `mypy app worker` (strict): `Success: no issues found in 80 source files`
-- `pytest -v`: **42 passed**
+- `pytest -v`: **43 passed**
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): **3 passed**
 - `npm run build` (`tsc -b && vite build`): Passed
@@ -135,7 +135,8 @@ Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upg
 
 - Added `worker_id`, `lease_expires_at`, `heartbeat_at`, and `RECOVERING` status (`fe8f8eb594e1`, `c418ce68a871`).
 - Implemented serialized recovery ownership (`get_fencing_generation` -> `claim_for_recovery` -> `compare_and_advance_fencing_generation` -> `finalize_recovery`) so stale recovery workers cannot advance generations or overwrite active executions.
+- Added `verify_and_touch_recovery_ownership()` and bounded generation conflict retry (`max_generation_retries=3`) in `recover_candidate()` so a valid recovery owner that encounters a stale worker's generation bump revalidates and extends its `RECOVERING` lease, re-reads the latest generation, and completes recovery rather than leaving the workflow stranded in `RECOVERING`, while aborting immediately if recovery ownership was lost.
 - Made `finalize_recovery()` atomically honor live `WorkflowRun.cancellation_requested` via SQL `CASE`, transitioning cancelled runs to `CANCELLED` with `completed_at` and emitting `workflow_cancelled`.
 - Validated and extended unexpired lease ownership via `verify_and_touch_ownership(..., lease_seconds=...)` before starting graph execution or advancing generations in `execute_workflow_run()`.
 - Implemented atomic `workflow_fences` generation verification inside `FencedCheckpointSaver.aput()` and `aput_writes()` (`BEGIN IMMEDIATE` transaction in `adb_checkpoints.sqlite`), immediate `lease_lost_event` cancellation, and atomic DB callback fencing (`add_agent_run_if_owned`, `add_event_if_owned`).
-- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing`, `test_active_execution_lease_loss_cancels_graph_and_fences_callbacks`, `test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery`, `test_serialized_recovery_ownership_crash_boundaries_and_expired_start`, and `test_stale_recovery_fencing_authoritative_cancellation_and_startup_lease_extension`.
+- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing`, `test_active_execution_lease_loss_cancels_graph_and_fences_callbacks`, `test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery`, `test_serialized_recovery_ownership_crash_boundaries_and_expired_start`, `test_stale_recovery_fencing_authoritative_cancellation_and_startup_lease_extension`, and `test_recovery_generation_conflict_retry_and_lease_loss_abort`.

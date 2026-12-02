@@ -432,14 +432,15 @@ class WorkflowRepository:
         self._db.flush()
         return True
 
-    def verify_and_touch_ownership(
+    def _verify_and_touch_status_ownership(
         self,
         workflow_run_id: uuid.UUID,
         *,
+        expected_status: WorkflowStatus,
         worker_id: str,
         lease_seconds: float | None = None,
     ) -> bool:
-        """Atomically verify active lease ownership and optionally extend lease_expires_at."""
+        """Atomically verify active lease ownership for a status and optionally extend it."""
         now = datetime.now(timezone.utc)
         values: dict[str, Any] = {"heartbeat_at": now, "updated_at": now}
         if lease_seconds is not None:
@@ -449,7 +450,7 @@ class WorkflowRepository:
             update(WorkflowRun)
             .where(
                 WorkflowRun.id == workflow_run_id,
-                WorkflowRun.status == WorkflowStatus.RUNNING,
+                WorkflowRun.status == expected_status,
                 WorkflowRun.worker_id == worker_id,
                 WorkflowRun.lease_expires_at.is_not(None),
                 WorkflowRun.lease_expires_at > now,
@@ -461,6 +462,36 @@ class WorkflowRepository:
             self._db.rollback()
             return False
         return True
+
+    def verify_and_touch_ownership(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        worker_id: str,
+        lease_seconds: float | None = None,
+    ) -> bool:
+        """Atomically verify active lease ownership and optionally extend lease_expires_at."""
+        return self._verify_and_touch_status_ownership(
+            workflow_run_id,
+            expected_status=WorkflowStatus.RUNNING,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+        )
+
+    def verify_and_touch_recovery_ownership(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        recovery_worker_id: str,
+        recovery_lease_seconds: float | None = None,
+    ) -> bool:
+        """Atomically verify active recovery lease ownership and optionally extend it."""
+        return self._verify_and_touch_status_ownership(
+            workflow_run_id,
+            expected_status=WorkflowStatus.RECOVERING,
+            worker_id=recovery_worker_id,
+            lease_seconds=recovery_lease_seconds,
+        )
 
     def add_agent_run_if_owned(
         self,
