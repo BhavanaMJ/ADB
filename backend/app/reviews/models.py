@@ -142,6 +142,8 @@ class VerifiedEvidenceBundle(BaseModel):
     split_report: dict[str, Any] | None = None
     provenance_summary: dict[str, Any] = Field(default_factory=dict)
     acquired_sources: list[dict[str, Any]] = Field(default_factory=list)
+    export_referenced_source_item_ids: list[str] = Field(default_factory=list)
+    export_scan_errors: list[str] = Field(default_factory=list)
     synthetic_only: bool = False
     synthetic_has_source_dependency: bool = False
     chatgpt_review_imported: dict[str, Any] | None = None

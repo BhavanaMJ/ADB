@@ -144,6 +144,8 @@ class ReleaseGateEngine:
         self, case: ReviewCase, evidence: VerifiedEvidenceBundle, now_iso: str
     ) -> GateResultResponse:
         reasons: list[str] = []
+        if evidence.export_scan_errors:
+            reasons.extend(evidence.export_scan_errors)
         if evidence.synthetic_has_source_dependency:
             reasons.append(
                 "Records declare upstream source dependencies without verified acquired provenance."
@@ -423,11 +425,7 @@ class ReleaseGateEngine:
     def _check_rights_coverage(
         evidence: VerifiedEvidenceBundle, rights_reviews: list[RightsReview]
     ) -> list[str]:
-        expected_ids = {
-            str(s["acquired_source_item_id"])
-            for s in evidence.acquired_sources
-            if s.get("acquired_source_item_id")
-        }
+        expected_ids = {str(sid) for sid in evidence.export_referenced_source_item_ids if sid}
         covered_ids = {str(rr.acquired_source_item_id) for rr in rights_reviews}
         errors: list[str] = []
         missing = sorted(expected_ids - covered_ids)

@@ -263,8 +263,9 @@ class EvidenceCollector:
             )
 
         # Inspect every exported JSONL record for source-dependency claims and reconcile
-        declared_refs: set[str] = set()
+        ref_to_item_id: dict[str, str] = {}
         for src in acquired_sources:
+            src_id = str(src["acquired_source_item_id"])
             for key in (
                 "acquired_source_item_id",
                 "provider_item_id",
@@ -273,22 +274,59 @@ class EvidenceCollector:
             ):
                 val = src.get(key)
                 if isinstance(val, str) and val.strip():
-                    declared_refs.add(val.strip())
+                    ref_to_item_id[val.strip()] = src_id
 
         discovered_deps: set[str] = set()
+        export_scan_errors: list[str] = []
         for jsonl_rel in exported_jsonl_paths:
             try:
                 jsonl_bytes = self._storage.read_file(project.slug, jsonl_rel)
-                for line in jsonl_bytes.decode("utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    rec = json.loads(line)
-                    if isinstance(rec, dict):
-                        discovered_deps.update(_extract_record_dependencies(rec))
-            except (FileNotFoundStorageError, UnicodeDecodeError, json.JSONDecodeError):
-                pass
+                text = jsonl_bytes.decode("utf-8")
+            except FileNotFoundStorageError:
+                err = f"Exported JSONL file missing during dependency scan: {jsonl_rel}"
+                export_scan_errors.append(err)
+                integrity_errors.append(err)
+                continue
+            except UnicodeDecodeError as exc:
+                err = f"Exported JSONL file {jsonl_rel} is not valid UTF-8: {exc}"
+                export_scan_errors.append(err)
+                integrity_errors.append(err)
+                continue
 
-        undeclared_deps = sorted(discovered_deps - declared_refs)
+            for line_no, raw_line in enumerate(text.splitlines(), start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    err = f"Malformed JSONL record in {jsonl_rel} line {line_no}: {exc}"
+                    export_scan_errors.append(err)
+                    integrity_errors.append(err)
+                    continue
+                if not isinstance(rec, dict):
+                    err = f"Non-object JSONL record in {jsonl_rel} line {line_no}."
+                    export_scan_errors.append(err)
+                    integrity_errors.append(err)
+                    continue
+                discovered_deps.update(_extract_record_dependencies(rec))
+
+        referenced_ids: set[str] = set()
+        undeclared_deps: list[str] = []
+        for dep in sorted(discovered_deps):
+            matched_id = ref_to_item_id.get(dep)
+            if matched_id is not None:
+                referenced_ids.add(matched_id)
+            else:
+                undeclared_deps.append(dep)
+
+        if discovered_deps:
+            export_referenced_source_item_ids = sorted(referenced_ids)
+        else:
+            export_referenced_source_item_ids = [
+                str(s["acquired_source_item_id"]) for s in acquired_sources
+            ]
+
         synthetic_has_source_dependency = len(undeclared_deps) > 0
         for dep in undeclared_deps:
             integrity_errors.append(
@@ -357,6 +395,8 @@ class EvidenceCollector:
             split_report=split_report,
             provenance_summary=provenance_summary,
             acquired_sources=acquired_sources,
+            export_referenced_source_item_ids=export_referenced_source_item_ids,
+            export_scan_errors=export_scan_errors,
             synthetic_only=synthetic_only,
             synthetic_has_source_dependency=synthetic_has_source_dependency,
             chatgpt_review_imported=chatgpt_imported,
@@ -434,34 +474,24 @@ class EvidenceCollector:
 
         if not isinstance(prov_json, dict):
             return False, f"Provenance file {prov_rel} is not a JSON object."
-        if str(prov_json.get("source_item_id") or "") != str(item.id):
-            return False, "Provenance source_item_id does not match acquired source item."
-        if (
-            prov_json.get("project_id") is not None
-            and str(prov_json.get("project_id")) != str(item.project_id)
-        ):
-            return False, "Provenance project_id does not match acquired source item."
-        if (
-            prov_json.get("acquisition_run_id") is not None
-            and str(prov_json.get("acquisition_run_id")) != str(item.acquisition_run_id)
-        ):
-            return False, "Provenance acquisition_run_id does not match acquired source item."
-        if (
-            prov_json.get("provider") is not None
-            and str(prov_json.get("provider")) != item.provider
-        ):
-            return False, "Provenance provider does not match acquired source item."
-        if (
-            prov_json.get("provider_item_id") is not None
-            and str(prov_json.get("provider_item_id")) != item.provider_item_id
-        ):
-            return False, "Provenance provider_item_id does not match acquired source item."
-        if (
-            prov_json.get("relative_storage_path") is not None
-            and str(prov_json.get("relative_storage_path")) != asset_rel
-        ):
-            return False, "Provenance relative_storage_path does not match acquired asset."
-        if str(prov_json.get("sha256") or "") != item.file_checksum:
-            return False, "Provenance SHA-256 does not match acquired asset checksum."
+        required_identity = {
+            "source_item_id": str(item.id),
+            "project_id": str(item.project_id),
+            "acquisition_run_id": str(item.acquisition_run_id),
+            "provider": item.provider,
+            "provider_item_id": item.provider_item_id,
+            "relative_storage_path": asset_rel,
+            "sha256": item.file_checksum,
+        }
+        for field_name, expected_val in required_identity.items():
+            raw_val = prov_json.get(field_name)
+            if raw_val is None or str(raw_val).strip() == "":
+                return False, f"Provenance missing required identity field {field_name!r}."
+            if str(raw_val) != expected_val:
+                return (
+                    False,
+                    f"Provenance {field_name} mismatch: expected {expected_val!r}, "
+                    f"got {str(raw_val)!r}.",
+                )
 
         return True, None

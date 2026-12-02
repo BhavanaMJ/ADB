@@ -1079,3 +1079,166 @@ def test_rights_review_coverage_mismatch_blocks_and_valid_coverage_passes(tmp_pa
             )
 
     engine.dispose()
+
+
+def test_provenance_missing_and_mismatched_identity_fields_block(tmp_path: Path) -> None:
+    """Missing or mismatched provenance identity fields fail verification and block release."""
+    engine, sf, storage, _ = _build_env(tmp_path)
+    with sf() as db:
+        p1, slug1, wf1, acq1 = _seed_exported_workflow(
+            db,
+            storage,
+            project_name="ProvId",
+            acquired_items=[{"provider_item_id": "id-1", "creator": "Alice"}],
+        )
+        svc = ReviewGovernanceService(db, storage)
+        case = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p1),
+                workflow_run_id=str(wf1),
+                export_version=1,
+                intended_use="internal_evaluation",
+                operator_id="op-1",
+            )
+        )
+        item = db.get(AcquiredSourceItem, acq1[0])
+        assert item is not None and item.provenance_path is not None
+        orig_prov = json.loads(storage.read_file(slug1, item.provenance_path).decode("utf-8"))
+
+        # 1. Missing required field (provider omitted)
+        missing_prov = dict(orig_prov)
+        missing_prov.pop("provider")
+        storage.save_file(slug1, item.provenance_path, json.dumps(missing_prov), overwrite=True)
+        ev_miss = svc.get_evidence(uuid.UUID(case.id))
+        assert ev_miss.acquired_sources[0]["provenance_verified"] is False
+        assert "missing required identity field 'provider'" in str(
+            ev_miss.acquired_sources[0]["provenance_error"]
+        )
+        g_miss = svc.evaluate_gates(uuid.UUID(case.id))
+        assert next(g for g in g_miss.gates if g.gate_name == "provenance").status == "blocked"
+
+        # 2. Mismatched identity field (acquisition_run_id changed)
+        mismatched_prov = dict(orig_prov)
+        mismatched_prov["acquisition_run_id"] = str(uuid.uuid4())
+        storage.save_file(
+            slug1, item.provenance_path, json.dumps(mismatched_prov), overwrite=True
+        )
+        ev_bad = svc.get_evidence(uuid.UUID(case.id))
+        assert ev_bad.acquired_sources[0]["provenance_verified"] is False
+        assert "acquisition_run_id mismatch" in str(
+            ev_bad.acquired_sources[0]["provenance_error"]
+        )
+        g_bad = svc.evaluate_gates(uuid.UUID(case.id))
+        assert next(g for g in g_bad.gates if g.gate_name == "provenance").status == "blocked"
+
+    engine.dispose()
+
+
+def test_malformed_jsonl_blocks_and_continues_scanning_remaining_lines(tmp_path: Path) -> None:
+    """Malformed JSONL line records an integrity error and still scans later records."""
+    engine, sf, storage, _ = _build_env(tmp_path)
+    with sf() as db:
+        p1, slug1, wf1, _ = _seed_exported_workflow(db, storage, project_name="BadJsonl")
+        svc = ReviewGovernanceService(db, storage)
+        case = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p1),
+                workflow_run_id=str(wf1),
+                export_version=1,
+                intended_use="internal_evaluation",
+                operator_id="op-1",
+            )
+        )
+        jsonl_rel = f"workflows/{wf1}/07_packaging/v1/jsonl/dataset.jsonl"
+        later_valid = json.dumps(
+            {
+                "record_id": "rec-later",
+                "question": "Q?",
+                "answer": "A.",
+                "category": "energy",
+                "origin": "synthetic",
+                "source_url": "https://later-undeclared.example.com/item",
+            }
+        )
+        storage.save_file(
+            slug1, jsonl_rel, f"{{broken-json\n{later_valid}\n".encode(), overwrite=True
+        )
+
+        ev = svc.get_evidence(uuid.UUID(case.id))
+        assert any("Malformed JSONL record" in e for e in ev.export_scan_errors)
+        assert any("later-undeclared.example.com" in e for e in ev.integrity_errors)
+        gates = svc.evaluate_gates(uuid.UUID(case.id))
+        assert not gates.release_eligible
+        assert next(g for g in gates.gates if g.gate_name == "provenance").status == "blocked"
+        ev_g = next(g for g in gates.gates if g.gate_name == "evidence_integrity")
+        assert ev_g.status == "blocked"
+
+    engine.dispose()
+
+
+def test_extra_unreferenced_rights_row_blocks_release(tmp_path: Path) -> None:
+    """Export referencing 1 source while RightsReview has an extra unreferenced source blocks."""
+    engine, sf, storage, _ = _build_env(tmp_path)
+    with sf() as db:
+        p1, _, wf1, acq1 = _seed_exported_workflow(
+            db,
+            storage,
+            project_name="ExtraRights",
+            acquired_items=[
+                {"provider_item_id": "used-1", "creator": "Alice"},
+                {"provider_item_id": "unused-2", "creator": "Bob"},
+            ],
+            records=[
+                {
+                    "record_id": "rec-1",
+                    "question": "Q1?",
+                    "answer": "A1.",
+                    "category": "energy",
+                    "origin": "sourced",
+                    "source_item_id": "used-1",
+                }
+            ],
+        )
+        svc = ReviewGovernanceService(db, storage)
+        case = svc.create_review_case(
+            ReviewCaseCreateRequest(
+                project_id=str(p1),
+                workflow_run_id=str(wf1),
+                export_version=1,
+                intended_use="commercial_use",
+                operator_id="op-1",
+            )
+        )
+        svc.record_quality_decision(
+            uuid.UUID(case.id),
+            QualityDecisionRequest(operator_id="op-1", decision="approved", rationale="ok"),
+        )
+        svc.record_rights_decisions(
+            uuid.UUID(case.id),
+            RightsDecisionsRequest(
+                operator_id="op-1",
+                decisions=[
+                    SingleRightsDecisionInput(
+                        acquired_source_item_id=str(acq1[0]),
+                        commercial_use_decision="approved_with_conditions",
+                        redistribution_decision="approved_with_conditions",
+                        rationale="CC-BY",
+                    ),
+                    SingleRightsDecisionInput(
+                        acquired_source_item_id=str(acq1[1]),
+                        commercial_use_decision="approved_with_conditions",
+                        redistribution_decision="approved_with_conditions",
+                        rationale="CC-BY",
+                    ),
+                ],
+            ),
+        )
+        ev = svc.get_evidence(uuid.UUID(case.id))
+        assert ev.export_referenced_source_item_ids == [str(acq1[0])]
+
+        gates = svc.evaluate_gates(uuid.UUID(case.id))
+        comm = next(g for g in gates.gates if g.gate_name == "commercial_use")
+        assert comm.status == "blocked"
+        assert any("Unrelated rights review record" in r for r in comm.reasons)
+
+    engine.dispose()
