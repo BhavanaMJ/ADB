@@ -16,6 +16,12 @@
 ## 3. Cost Controls & Fallback Rules
 
 - `PAID_API_ENABLED=false` and `OPENROUTER_FREE_ONLY=true` by default.
+- `MONTHLY_API_BUDGET=0` and `PROJECT_API_BUDGET=0` are enforced as **zero permitted paid expenditure** (not unlimited). Any paid request is rejected with `BudgetExceededError` when the applicable budget is `<= 0` or exhausted.
+- If prior successful paid requests lack verified cost accounting (`estimated_cost=None`), or if budget accounting is unavailable, subsequent paid requests are blocked to prevent unmonitored spend.
 - Paid models are rejected and recorded as `blocked` when paid access is disabled.
 - Fallback never silently switches to a paid model or an incapable model.
 - If all configured providers fail, `AllProvidersFailedError` is raised with the full error list and original `request_metadata` preserved.
+
+## 4. Limitations
+
+- `UsageTracker` is currently in-memory only; it does not persist spend across process restarts or synchronize across concurrent worker processes. **Paid API access (`PAID_API_ENABLED`) must remain disabled until persistent, concurrency-safe budget accounting is implemented.**

@@ -288,3 +288,189 @@ async def test_router_respects_capability_and_non_llm_tasks() -> None:
             structured=True,
         )
     assert any("does not support structured output" in e["error"] for e in exc_info.value.errors)
+
+
+async def test_zero_monthly_and_project_budgets_block_paid_requests() -> None:
+    """Zero budgets mean zero permitted paid expenditure even when paid API is enabled."""
+
+    def ok_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "paid"}}]})
+
+    or_provider = OpenRouterProvider(
+        api_key="sk-test",
+        default_model="openai/gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)),
+    )
+
+    # 1. MONTHLY_API_BUDGET=0 blocks paid request
+    zero_monthly = _settings(
+        paid_api_enabled=True,
+        openrouter_free_only=False,
+        monthly_api_budget=0.0,
+        project_api_budget=5.0,
+        default_cloud_model="openai/gpt-4o",
+    )
+    reg_monthly = ModelRegistry(zero_monthly)
+    reg_monthly.set_routing_rule(
+        TaskRoutingRule(
+            task_type=TaskType.GENERATION,
+            preferred_provider=LLMProviderName.OPENROUTER,
+            preferred_model="openai/gpt-4o",
+            fallback_provider=None,
+        )
+    )
+    router_zero_monthly = ModelRouter(
+        settings=zero_monthly,
+        providers={LLMProviderName.OPENROUTER: or_provider},
+        registry=reg_monthly,
+    )
+    with pytest.raises(AllProvidersFailedError) as exc_monthly:
+        await router_zero_monthly.route(
+            LLMRequest(user_message="hi", task_type=TaskType.GENERATION, allow_paid=True)
+        )
+    assert "Monthly API budget is 0" in exc_monthly.value.errors[0]["error"]
+    assert router_zero_monthly.usage_tracker.list_records()[0].status == "blocked"
+
+    # 2. PROJECT_API_BUDGET=0 blocks project-scoped paid request even if monthly > 0
+    zero_project = _settings(
+        paid_api_enabled=True,
+        openrouter_free_only=False,
+        monthly_api_budget=10.0,
+        project_api_budget=0.0,
+        default_cloud_model="openai/gpt-4o",
+    )
+    reg_project = ModelRegistry(zero_project)
+    reg_project.set_routing_rule(
+        TaskRoutingRule(
+            task_type=TaskType.GENERATION,
+            preferred_provider=LLMProviderName.OPENROUTER,
+            preferred_model="openai/gpt-4o",
+            fallback_provider=None,
+        )
+    )
+    router_zero_project = ModelRouter(
+        settings=zero_project,
+        providers={LLMProviderName.OPENROUTER: or_provider},
+        registry=reg_project,
+    )
+    with pytest.raises(AllProvidersFailedError) as exc_proj:
+        await router_zero_project.route(
+            LLMRequest(
+                user_message="hi",
+                task_type=TaskType.GENERATION,
+                allow_paid=True,
+                project_id="proj-1",
+            )
+        )
+    assert "Project API budget is 0" in exc_proj.value.errors[0]["error"]
+    assert router_zero_project.usage_tracker.list_records()[0].status == "blocked"
+
+
+async def test_positive_budget_exhaustion_and_unpriced_accounting_guard() -> None:
+    """Positive budgets allow verified usage until exhausted and block unpriced paid usage."""
+    from app.llm import UsageRecord, UsageTracker
+
+    def ok_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-4o",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    or_provider = OpenRouterProvider(
+        api_key="sk-test",
+        default_model="openai/gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)),
+    )
+    settings = _settings(
+        paid_api_enabled=True,
+        openrouter_free_only=False,
+        monthly_api_budget=5.0,
+        project_api_budget=2.0,
+        default_cloud_model="openai/gpt-4o",
+    )
+    registry = ModelRegistry(settings)
+    registry.set_routing_rule(
+        TaskRoutingRule(
+            task_type=TaskType.GENERATION,
+            preferred_provider=LLMProviderName.OPENROUTER,
+            preferred_model="openai/gpt-4o",
+            fallback_provider=None,
+        )
+    )
+
+    tracker = UsageTracker()
+    tracker.record(
+        UsageRecord(
+            provider=LLMProviderName.OPENROUTER,
+            model="openai/gpt-4o",
+            task=TaskType.GENERATION,
+            status="success",
+            is_paid=True,
+            estimated_cost=1.5,
+            project_id="proj-a",
+        )
+    )
+    router = ModelRouter(
+        settings=settings,
+        providers={LLMProviderName.OPENROUTER: or_provider},
+        registry=registry,
+        usage_tracker=tracker,
+    )
+
+    # First call succeeds (1.5 < 2.0 project budget, 1.5 < 5.0 monthly budget),
+    # and records unpriced paid usage (estimated_cost=None).
+    res = await router.route(
+        LLMRequest(
+            user_message="hi",
+            task_type=TaskType.GENERATION,
+            allow_paid=True,
+            project_id="proj-a",
+        )
+    )
+    assert res.content == "ok"
+
+    # Subsequent paid call is blocked because prior paid call lacked verified cost accounting
+    with pytest.raises(AllProvidersFailedError) as exc_unpriced:
+        await router.route(
+            LLMRequest(
+                user_message="hi again",
+                task_type=TaskType.GENERATION,
+                allow_paid=True,
+                project_id="proj-a",
+            )
+        )
+    assert "lacks verified cost accounting" in exc_unpriced.value.errors[0]["error"]
+
+    # Exhausted project budget blocks project-scoped request
+    tracker_exhausted = UsageTracker()
+    tracker_exhausted.record(
+        UsageRecord(
+            provider=LLMProviderName.OPENROUTER,
+            model="openai/gpt-4o",
+            task=TaskType.GENERATION,
+            status="success",
+            is_paid=True,
+            estimated_cost=2.0,
+            project_id="proj-b",
+        )
+    )
+    router_exhausted = ModelRouter(
+        settings=settings,
+        providers={LLMProviderName.OPENROUTER: or_provider},
+        registry=registry,
+        usage_tracker=tracker_exhausted,
+    )
+    with pytest.raises(AllProvidersFailedError) as exc_exhausted:
+        await router_exhausted.route(
+            LLMRequest(
+                user_message="hi",
+                task_type=TaskType.GENERATION,
+                allow_paid=True,
+                project_id="proj-b",
+            )
+        )
+    assert "Project API budget exceeded" in exc_exhausted.value.errors[0]["error"]

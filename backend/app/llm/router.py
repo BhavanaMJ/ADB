@@ -99,26 +99,124 @@ class ModelRouter:
             )
 
         if is_paid:
-            monthly_spent = self._tracker.total_verified_cost()
-            if (
-                self._settings.monthly_api_budget > 0
-                and monthly_spent >= self._settings.monthly_api_budget
+            if not hasattr(self._tracker, "total_verified_cost") or not hasattr(
+                self._tracker, "has_unpriced_paid_usage"
             ):
+                raise BudgetExceededError(
+                    "Paid usage blocked: budget accounting is unavailable",
+                    provider=provider.value,
+                    model=model_id,
+                    request_metadata=request.metadata,
+                )
+
+            if self._settings.monthly_api_budget <= 0:
+                self._record_blocked(
+                    provider=provider,
+                    model_id=model_id,
+                    request=request,
+                    reason="Monthly API budget is 0; paid usage is not permitted",
+                )
+                raise BudgetExceededError(
+                    "Monthly API budget is 0; paid usage is not permitted",
+                    provider=provider.value,
+                    model=model_id,
+                    request_metadata=request.metadata,
+                )
+
+            if self._tracker.has_unpriced_paid_usage():
+                self._record_blocked(
+                    provider=provider,
+                    model_id=model_id,
+                    request=request,
+                    reason="Insufficient cost accounting for prior paid usage",
+                )
+                raise BudgetExceededError(
+                    "Paid usage blocked: prior paid request lacks verified cost accounting",
+                    provider=provider.value,
+                    model=model_id,
+                    request_metadata=request.metadata,
+                )
+
+            monthly_spent = self._tracker.total_verified_cost()
+            if monthly_spent >= self._settings.monthly_api_budget:
+                self._record_blocked(
+                    provider=provider,
+                    model_id=model_id,
+                    request=request,
+                    reason="Monthly API budget exceeded",
+                )
                 raise BudgetExceededError(
                     "Monthly API budget exceeded",
                     provider=provider.value,
                     model=model_id,
                     request_metadata=request.metadata,
                 )
-            if request.project_id and self._settings.project_api_budget > 0:
+
+            if request.project_id is not None:
+                if self._settings.project_api_budget <= 0:
+                    self._record_blocked(
+                        provider=provider,
+                        model_id=model_id,
+                        request=request,
+                        reason="Project API budget is 0; paid usage is not permitted",
+                    )
+                    raise BudgetExceededError(
+                        "Project API budget is 0; paid usage is not permitted",
+                        provider=provider.value,
+                        model=model_id,
+                        request_metadata=request.metadata,
+                    )
+
+                if self._tracker.has_unpriced_paid_usage(project_id=request.project_id):
+                    self._record_blocked(
+                        provider=provider,
+                        model_id=model_id,
+                        request=request,
+                        reason="Insufficient project cost accounting for prior paid usage",
+                    )
+                    raise BudgetExceededError(
+                        "Paid usage blocked: prior project paid request lacks cost accounting",
+                        provider=provider.value,
+                        model=model_id,
+                        request_metadata=request.metadata,
+                    )
+
                 project_spent = self._tracker.total_verified_cost(project_id=request.project_id)
                 if project_spent >= self._settings.project_api_budget:
+                    self._record_blocked(
+                        provider=provider,
+                        model_id=model_id,
+                        request=request,
+                        reason="Project API budget exceeded",
+                    )
                     raise BudgetExceededError(
                         "Project API budget exceeded",
                         provider=provider.value,
                         model=model_id,
                         request_metadata=request.metadata,
                     )
+
+    def _record_blocked(
+        self,
+        *,
+        provider: LLMProviderName,
+        model_id: str,
+        request: LLMRequest,
+        reason: str,
+    ) -> None:
+        """Record a blocked LLM request in the usage tracker."""
+        self._tracker.record(
+            UsageRecord(
+                provider=provider,
+                model=model_id,
+                task=request.task_type,
+                status="blocked",
+                is_paid=self._is_model_paid(provider, model_id),
+                project_id=request.project_id,
+                error_message=reason,
+                request_metadata=request.metadata,
+            )
+        )
 
     def _check_capability(
         self,
@@ -226,6 +324,7 @@ class ModelRouter:
                         output_tokens=response.usage.output_tokens,
                         duration_ms=response.duration_ms,
                         status="success",
+                        is_paid=self._is_model_paid(response.provider, response.model),
                         estimated_cost=response.estimated_cost,
                         project_id=request.project_id,
                         request_metadata=request.metadata,

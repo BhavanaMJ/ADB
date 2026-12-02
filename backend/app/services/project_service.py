@@ -180,20 +180,34 @@ class ProjectService:
             )
 
         slug = project.slug
+        staged_path: str | None = None
         try:
-            archived_path = self._storage.delete_project_workspace(
-                slug,
-                confirm=confirm,
-                archive=archive,
-            )
+            staged_path = self._storage.stage_project_workspace(slug)
             self._projects.delete(project)
             self._db.commit()
         except WorkspaceDeletionNotConfirmedError as exc:
             self._db.rollback()
+            if staged_path is not None:
+                self._storage.restore_staged_workspace(slug, staged_path)
             raise ProjectDeletionBlockedError(str(exc)) from exc
         except Exception:
             self._db.rollback()
+            if staged_path is not None:
+                self._storage.restore_staged_workspace(slug, staged_path)
             raise
+
+        archived_path: str | None = staged_path
+        if not archive and confirm and staged_path is not None:
+            try:
+                self._storage.finalize_staged_deletion(staged_path)
+                archived_path = None
+            except Exception as exc:
+                logger.warning(
+                    "Project %s deleted in DB, but failed to clean up staged directory %s: %s",
+                    slug,
+                    staged_path,
+                    str(exc),
+                )
 
         action = "archived" if archive else "deleted"
         return ProjectDeleteResponse(

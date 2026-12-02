@@ -194,6 +194,38 @@ Verified in `tests/test_storage.py` and `tests/test_llm.py`:
 ## 21. Recommendation for Phase 2
 
 Proceed to **Phase 2 — Agent Implementations and LangGraph Workflows**:
-1. Persist `UsageRecord` and `ModelConfiguration` via repositories.
+1. Persist `UsageRecord` and `ModelConfiguration` via repositories with concurrency-safe budget accounting before enabling paid APIs.
 2. Implement prompt and schema registries (`prompts/`, `schemas/`, `dataset_templates/`).
 3. Implement the LangGraph state graph and the eight specialized agents (`planner`, `researcher`, `synthesizer`, `curator`, `validator`, `reviewer`, `benchmarker`, `exporter`) using the Phase 1 `ModelRouter` and `StorageService`.
+
+---
+
+## 22. Independent Review Corrections (Post-26a9717)
+
+### Original Findings
+1. **Zero-budget enforcement:** `ModelRouter._enforce_cost_controls()` previously checked `monthly_api_budget > 0` and `project_api_budget > 0`, treating `0` as unlimited rather than zero permitted paid expenditure.
+2. **Project deletion transaction consistency:** `ProjectService.delete_project()` previously deleted or archived the filesystem workspace before `db.commit()`, leaving the DB record and workspace inconsistent if `db.commit()` failed.
+
+### Corrections Implemented
+1. **Budget & Accounting Guards (`app/llm/router.py`, `app/llm/usage_tracker.py`, `app/llm/schemas.py`):**
+   - `MONTHLY_API_BUDGET=0` and `PROJECT_API_BUDGET=0` now reject paid requests with `BudgetExceededError` and record `status="blocked"`.
+   - Added `is_paid` on `UsageRecord` and `UsageTracker.has_unpriced_paid_usage()`, blocking subsequent paid requests if accounting is unavailable or prior paid usage lacked verified cost data.
+2. **Staged Deletion with Compensating Rollback (`app/services/project_service.py`, `app/storage/local_storage.py`, `app/storage/storage_service.py`):**
+   - Added `stage_project_workspace()`, `restore_staged_workspace()`, and `finalize_staged_deletion()`.
+   - `ProjectService.delete_project()` stages the workspace to `_archived/`, commits the DB delete, restores the workspace if DB commit fails, and only permanently removes the staged directory after DB commit succeeds (when `confirm=True`).
+
+### New Regression Tests
+- `tests/test_llm.py::test_zero_monthly_and_project_budgets_block_paid_requests`
+- `tests/test_llm.py::test_positive_budget_exhaustion_and_unpriced_accounting_guard`
+- `tests/test_projects_api.py::test_project_deletion_db_failure_restores_workspace`
+
+### Updated Verification Results
+- `ruff check app worker tests`: `All checks passed!`
+- `mypy app worker` (strict): `Success: no issues found in 53 source files`
+- `pytest -v`: `24 passed, 4 warnings in 1.07s`
+- `npm run lint` (`eslint .`): Passed (0 errors)
+- `npm test` (`vitest run`): `Test Files 1 passed (1)`, `Tests 3 passed (3)`
+- `npm run build` (`tsc -b && vite build`): `built in 502ms`
+
+### Remaining Limitations
+- `UsageTracker` remains in-memory only and is not persistent across restarts or synchronized across concurrent workers; `PAID_API_ENABLED` must remain `false` until persistent, concurrency-safe budget accounting is implemented.

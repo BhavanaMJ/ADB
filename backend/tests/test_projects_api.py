@@ -190,3 +190,60 @@ def test_llm_and_system_health_endpoints(api_client: TestClient) -> None:
     models_res = api_client.get("/api/v1/llm/models")
     assert models_res.status_code == 200
     assert "models" in models_res.json()
+
+
+def test_project_deletion_db_failure_restores_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If DB commit fails during delete/archive, workspace and DB record remain intact."""
+    from sqlalchemy.exc import OperationalError
+
+    from app.api.schemas import ProjectCreateRequest
+
+    db_url = f"sqlite:///{tmp_path / 'tx_test.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+
+    storage = StorageService(LocalStorage(projects_dir))
+    with session_factory() as db:
+        service = ProjectService(db=db, storage=storage)
+        created = service.create_project(
+            ProjectCreateRequest(name="Tx Safe Project", category="qa")
+        )
+        storage.save_file(created.slug, "00_requirements/keep.txt", "important data")
+
+        def fail_commit() -> None:
+            raise OperationalError("COMMIT", {}, Exception("simulated disk full"))
+
+        monkeypatch.setattr(db, "commit", fail_commit)
+
+        # Simulate DB commit failure on permanent delete (confirm=True)
+        with pytest.raises(OperationalError):
+            service.delete_project(created.id, confirm=True)
+
+        # Restore real commit and verify both DB record and workspace file are intact
+        monkeypatch.undo()
+        persisted = service.get_project(created.id)
+        assert persisted.slug == created.slug
+        assert storage.read_file(created.slug, "00_requirements/keep.txt") == b"important data"
+
+        # Simulate DB commit failure on archive=True
+        monkeypatch.setattr(db, "commit", fail_commit)
+        with pytest.raises(OperationalError):
+            service.delete_project(created.id, archive=True)
+
+        monkeypatch.undo()
+        persisted_after_archive_fail = service.get_project(created.id)
+        assert persisted_after_archive_fail.slug == created.slug
+        assert storage.read_file(created.slug, "00_requirements/keep.txt") == b"important data"
+
+        # Now real confirm=True delete succeeds and removes both DB record and workspace
+        del_res = service.delete_project(created.id, confirm=True)
+        assert del_res.action == "deleted"
+        assert not (projects_dir / created.slug).exists()

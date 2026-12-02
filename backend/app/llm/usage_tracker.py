@@ -23,3 +23,11 @@ class UsageTracker:
         """Sum estimated costs only where reliable pricing data was recorded."""
         records = self.list_records(project_id=project_id)
         return sum(r.estimated_cost for r in records if r.estimated_cost is not None)
+
+    def has_unpriced_paid_usage(self, *, project_id: str | None = None) -> bool:
+        """Return True if any successful paid request lacked verified cost data."""
+        records = self.list_records(project_id=project_id)
+        return any(
+            r.status == "success" and r.is_paid and r.estimated_cost is None
+            for r in records
+        )

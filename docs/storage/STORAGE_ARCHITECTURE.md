@@ -32,4 +32,7 @@ projects/{project_slug}/
 - **Path Traversal Protection:** `PathManager.resolve_safe_path()` rejects absolute paths and verifies `resolved.relative_to(project_root)` for every operation.
 - **Atomic Writes:** `save_file()` writes to a temporary file in the target directory, flushes/fsyncs, and atomically replaces via `os.replace()`. Existing files are protected unless `overwrite=True`.
 - **Checksums:** SHA-256 hex digests are computed in streaming 64 KiB chunks.
-- **Safe Deletion Policy:** `delete_project_workspace()` raises `WorkspaceDeletionNotConfirmedError` unless `confirm=True` or `archive=True` (moving to `projects/_archived/{slug}-{timestamp}`).
+- **Safe Deletion Policy & Transaction Consistency:** `delete_project_workspace()` raises `WorkspaceDeletionNotConfirmedError` unless `confirm=True` or `archive=True` (moving to `projects/_archived/{slug}-{timestamp}`). `ProjectService.delete_project()` uses a three-stage compensating transaction:
+  1. Stage the workspace into `projects/_archived/` (`stage_project_workspace`).
+  2. Delete the database record and `commit()`. If the DB commit fails, `rollback()` and restore the staged workspace back to `projects/{slug}` (`restore_staged_workspace`).
+  3. Only after DB commit succeeds, permanently delete the staged directory when `confirm=True` (`finalize_staged_deletion`), or leave it in `_archived/` when `archive=True`.

@@ -30,6 +30,22 @@ class StorageService:
             archive=archive,
         )
 
+    def stage_project_workspace(self, project_slug: str) -> str | None:
+        """Move workspace to staging/archive area prior to DB commit."""
+        if isinstance(self._backend, LocalStorage):
+            return self._backend.stage_project_workspace(project_slug)
+        return self._backend.delete_project_workspace(project_slug, archive=True)
+
+    def restore_staged_workspace(self, project_slug: str, staged_path: str) -> None:
+        """Restore a staged workspace if a subsequent DB transaction fails."""
+        if isinstance(self._backend, LocalStorage):
+            self._backend.restore_staged_workspace(project_slug, staged_path)
+
+    def finalize_staged_deletion(self, staged_path: str) -> None:
+        """Permanently remove a staged workspace after DB commit succeeds."""
+        if isinstance(self._backend, LocalStorage):
+            self._backend.finalize_staged_deletion(staged_path)
+
     def save_file(
         self,
         project_slug: str,

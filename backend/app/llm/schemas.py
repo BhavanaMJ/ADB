@@ -111,6 +111,7 @@ class UsageRecord(BaseModel):
     output_tokens: int = Field(default=0, ge=0)
     duration_ms: float = Field(default=0.0, ge=0.0)
     status: Literal["success", "failed", "blocked"]
+    is_paid: bool = False
     estimated_cost: float | None = None
     project_id: str | None = None
     error_message: str | None = None

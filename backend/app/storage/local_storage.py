@@ -91,18 +91,73 @@ class LocalStorage(StorageBackend):
 
         try:
             if archive:
-                archive_root = self._paths.get_archive_dir()
-                archive_root.mkdir(parents=True, exist_ok=True)
-                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                destination = archive_root / f"{project_slug}-{stamp}"
-                shutil.move(str(project_root), str(destination))
-                return str(destination)
+                return self.stage_project_workspace(project_slug)
 
             shutil.rmtree(project_root)
             return None
         except PermissionError as exc:
             raise StoragePermissionError(
                 f"Permission denied removing workspace for {project_slug!r}"
+            ) from exc
+
+    def stage_project_workspace(self, project_slug: str) -> str | None:
+        """Move a project workspace to _archived for reversible staged deletion/archival."""
+        project_root = self._paths.get_project_root(project_slug)
+        if not project_root.exists():
+            return None
+        try:
+            archive_root = self._paths.get_archive_dir()
+            archive_root.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ%f")
+            destination = archive_root / f"{project_slug}-{stamp}"
+            shutil.move(str(project_root), str(destination))
+            return str(destination)
+        except PermissionError as exc:
+            raise StoragePermissionError(
+                f"Permission denied staging workspace for {project_slug!r}"
+            ) from exc
+
+    def restore_staged_workspace(self, project_slug: str, staged_path: str) -> None:
+        """Compensating action: restore a staged workspace back to its active location."""
+        source = Path(staged_path).resolve()
+        archive_root = self._paths.get_archive_dir()
+        try:
+            source.relative_to(archive_root)
+        except ValueError as exc:
+            raise StoragePermissionError(
+                f"Refusing to restore path outside archive directory: {staged_path!r}"
+            ) from exc
+
+        if not source.exists():
+            return
+        project_root = self._paths.get_project_root(project_slug)
+        if project_root.exists():
+            return
+        try:
+            shutil.move(str(source), str(project_root))
+        except PermissionError as exc:
+            raise StoragePermissionError(
+                f"Permission denied restoring workspace for {project_slug!r}"
+            ) from exc
+
+    def finalize_staged_deletion(self, staged_path: str) -> None:
+        """Permanently delete a previously staged workspace after DB commit."""
+        target = Path(staged_path).resolve()
+        archive_root = self._paths.get_archive_dir()
+        try:
+            target.relative_to(archive_root)
+        except ValueError as exc:
+            raise StoragePermissionError(
+                f"Refusing to delete path outside archive directory: {staged_path!r}"
+            ) from exc
+
+        if not target.exists():
+            return
+        try:
+            shutil.rmtree(target)
+        except PermissionError as exc:
+            raise StoragePermissionError(
+                f"Permission denied finalizing deletion for {staged_path!r}"
             ) from exc
 
     def create_directory(self, project_slug: str, relative_path: str) -> str:
