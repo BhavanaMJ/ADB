@@ -1,0 +1,67 @@
+# ADB — Autonomous Dataset Builder
+
+**ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
+
+> **Current Status:** Phase 0 — Repository and Engineering Foundation.
+
+## Architecture Overview
+
+- **Frontend:** React + TypeScript + Vite + Tailwind CSS (`frontend/`)
+- **Backend:** Python + FastAPI (`backend/`)
+- **Orchestration (Phase 1+):** LangGraph
+- **AI Providers (Phase 1+):** OpenRouter (cloud) and Ollama (local)
+- **Database (Phase 1+):** SQLite + SQLAlchemy + Alembic
+- **Dataset Storage:** Local filesystem (`projects/`)
+- **Testing:** `pytest` (backend), `Vitest` (frontend)
+
+## Repository Layout
+
+```text
+ADB/
+├── frontend/            # React + TypeScript + Vite + Tailwind CSS UI
+├── backend/             # FastAPI backend, agent modules, worker, tests
+├── dataset_templates/   # Reusable dataset templates (Phase 1+)
+├── prompts/             # Versioned agent prompt templates (Phase 1+)
+├── schemas/             # JSON/dataset schemas (Phase 1+)
+├── projects/            # Local filesystem dataset project storage
+├── docs/                # Architecture documentation and phase reports
+└── scripts/             # Development setup, startup, and verification scripts
+```
+
+## Quick Start
+
+### 1. Environment Configuration
+
+```bash
+cp .env.example .env
+```
+
+### 2. Setup Dependencies
+
+```bash
+./scripts/setup.sh
+```
+
+### 3. Run Development Servers
+
+```bash
+./scripts/dev.sh
+```
+
+- Backend API: `http://127.0.0.1:8000` (Health check: `GET /health` and `GET /api/v1/health`)
+- Frontend UI: `http://127.0.0.1:5173`
+
+### 4. Run Verification Checks
+
+```bash
+./scripts/verify.sh
+```
+
+## Documentation
+
+- [System Architecture](docs/architecture/SYSTEM_ARCHITECTURE.md)
+- [Tech Stack](docs/architecture/TECH_STACK.md)
+- [Repository Structure](docs/architecture/REPOSITORY_STRUCTURE.md)
+- [Development Guidelines](docs/architecture/DEVELOPMENT_GUIDELINES.md)
+- [Implementation Roadmap](docs/architecture/IMPLEMENTATION_ROADMAP.md)
+- [Phase 0 Completion Report](docs/reports/PHASE_0_COMPLETION_REPORT.md)
