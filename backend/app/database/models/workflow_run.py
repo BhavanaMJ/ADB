@@ -21,6 +21,7 @@ class WorkflowStatus(str, Enum):
 
     PENDING = "pending"
     RUNNING = "running"
+    RECOVERING = "recovering"
     WAITING_FOR_INPUT = "waiting_for_input"
     COMPLETED = "completed"
     COMPLETED_WITH_WARNINGS = "completed_with_warnings"

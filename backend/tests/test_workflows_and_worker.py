@@ -937,7 +937,7 @@ async def test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery(
     def crash_reclaim(*_args: object, **_kwargs: object) -> bool:
         raise RuntimeError("simulated crash during reclaim")
 
-    monkeypatch.setattr(WorkflowRepository, "reclaim_expired_workflow", crash_reclaim)
+    monkeypatch.setattr(WorkflowRepository, "finalize_recovery", crash_reclaim)
     worker_crash = WorkflowWorker(
         session_factory=session_factory,
         settings=settings,
@@ -957,8 +957,13 @@ async def test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery(
                 {},
             )
 
-    # Undo crash and recover cleanly; only one worker can claim after recovery
+    # Undo crash, expire recovery lease, and recover cleanly; only one worker can claim
     monkeypatch.undo()
+    with session_factory() as db:
+        wf = WorkflowRepository(db).get_by_id(crash_run_id)
+        assert wf is not None
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
     await worker_crash.recover_on_startup()
     worker_rival = WorkflowWorker(
         session_factory=session_factory,
@@ -970,3 +975,283 @@ async def test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery(
     claim2 = worker_rival.claim_next_pending()
     assert claim1 == crash_run_id
     assert claim2 is None
+
+
+async def test_serialized_recovery_ownership_crash_boundaries_and_expired_start(
+    tmp_path: Path,
+) -> None:
+    """Tests A, B, C, D, E: recovery serialization, stale snapshot, crashes, expired start."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    from worker.runner import FencedCheckpointSaver, LeaseLostError, advance_fencing_generation
+
+    db_url = f"sqlite:///{tmp_path / 'rec_coord.db'}"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = tmp_path / "rec_coord_ckpt.sqlite"
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    base_settings = Settings()
+    settings = Settings(
+        adb_workspace_root=base_settings.adb_workspace_root,
+        projects_dir=str(projects_dir),
+        database_url=db_url,
+        default_local_model="llama3.1:8b",
+    )
+
+    with session_factory() as db:
+        proj_svc = ProjectService(db=db, storage=StorageService(LocalStorage(projects_dir)))
+        proj = proj_svc.create_project(ProjectCreateRequest(name="RecCoord", category="qa"))
+        spec = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="RecCoordQA",
+                dataset_type="qa-pairs",
+                description="Recovery coordination",
+                target_size=1,
+            ),
+        )
+        run_a = WorkflowRepository(db).create_workflow_run(
+            project_id=proj.id, specification_id=spec.id
+        )
+        run_a.status = WorkflowStatus.RUNNING
+        run_a.worker_id = "dead-worker"
+        run_a.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        db.commit()
+        run_id = run_a.id
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        old_gen = await advance_fencing_generation(raw_saver, str(run_id))
+        cp = empty_checkpoint()
+        cp["id"] = "cp-preserved"
+        await FencedCheckpointSaver(raw_saver, expected_generation=old_gen).aput(
+            {"configurable": {"thread_id": str(run_id), "checkpoint_ns": ""}},
+            cp,
+            {"source": "loop", "step": 1, "parents": {}},
+            {},
+        )
+
+    # Test A: Two recovery workers race concurrently -> only one claims & advances generation once
+    r1 = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="rec-1",
+    )
+    r2 = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="rec-2",
+    )
+    await asyncio.gather(r1.recover_on_startup(), r2.recover_on_startup())
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        row = await (
+            await raw_saver.conn.execute(
+                "SELECT generation FROM workflow_fences WHERE thread_id = ?", (str(run_id),)
+            )
+        ).fetchone()
+        assert row is not None
+        assert int(row[0]) == old_gen + 1
+
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        wf = repo.get_by_id(run_id)
+        assert wf is not None
+        assert wf.status == WorkflowStatus.PENDING
+        started_events = [
+            e for e in repo.list_events(run_id) if e.event_type == "recovery_started"
+        ]
+        assert len(started_events) == 1
+
+    # Test B: Stale recovery snapshot cannot invalidate new execution owner C
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        wf = repo.get_by_id(run_id)
+        assert wf is not None
+        repo.update_workflow_run(wf, status=WorkflowStatus.RUNNING)
+        wf.worker_id = "old-owner-b"
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        db.commit()
+
+    worker_rec_b = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="rec-b",
+    )
+    await worker_rec_b.recover_on_startup()
+
+    worker_c = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        checkpoint_db_path=ckpt_path,
+        worker_id="exec-c",
+    )
+    assert worker_c.claim_next_pending() == run_id
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        gen_c = await advance_fencing_generation(raw_saver, str(run_id))
+
+    # Stale recovery worker A attempts recover_candidate with its stale snapshot
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        stale_ok = await r1.recover_candidate(
+            raw_saver,
+            workflow_run_id=run_id,
+            expected_status=WorkflowStatus.RUNNING,
+            expected_worker_id="old-owner-b",
+            cancellation_requested=False,
+            current_stage=None,
+        )
+        assert stale_ok is False
+        row_after = await (
+            await raw_saver.conn.execute(
+                "SELECT generation FROM workflow_fences WHERE thread_id = ?", (str(run_id),)
+            )
+        ).fetchone()
+        assert row_after is not None and int(row_after[0]) == gen_c
+        # Worker C can still write checkpoints with gen_c
+        cp_c = empty_checkpoint()
+        cp_c["id"] = "cp-by-c"
+        await FencedCheckpointSaver(raw_saver, expected_generation=gen_c).aput(
+            {"configurable": {"thread_id": str(run_id), "checkpoint_ns": ""}},
+            cp_c,
+            {"source": "loop", "step": 2, "parents": {}},
+            {},
+        )
+
+    # Test C: Crash after acquiring RECOVERING ownership, before advancing generation
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        wf = repo.get_by_id(run_id)
+        assert wf is not None
+        wf.status = WorkflowStatus.RUNNING
+        wf.worker_id = "crashed-exec"
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        db.commit()
+
+    async def crash_before_gen() -> None:
+        raise RuntimeError("crash after recovery claim")
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        with pytest.raises(RuntimeError, match="crash after recovery claim"):
+            await r1.recover_candidate(
+                raw_saver,
+                workflow_run_id=run_id,
+                expected_status=WorkflowStatus.RUNNING,
+                expected_worker_id="crashed-exec",
+                cancellation_requested=False,
+                current_stage=None,
+                before_advance_generation=crash_before_gen,
+            )
+
+    # Normal execution worker cannot claim RECOVERING workflow
+    assert worker_c.claim_next_pending() is None
+
+    # Expire recovery lease -> r2 safely continues recovery
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        wf = repo.get_by_id(run_id)
+        assert wf is not None
+        assert wf.status == WorkflowStatus.RECOVERING
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+    await r2.recover_on_startup()
+    with session_factory() as db:
+        wf = WorkflowRepository(db).get_by_id(run_id)
+        assert wf is not None
+        assert wf.status == WorkflowStatus.PENDING
+
+    # Test D: Crash after advancing generation, before finalizing recovery
+    with session_factory() as db:
+        repo = WorkflowRepository(db)
+        wf = repo.get_by_id(run_id)
+        assert wf is not None
+        wf.status = WorkflowStatus.RUNNING
+        wf.worker_id = "crashed-exec-2"
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        db.commit()
+
+    async def crash_before_fin() -> None:
+        raise RuntimeError("crash after generation advance")
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        with pytest.raises(RuntimeError, match="crash after generation advance"):
+            await r1.recover_candidate(
+                raw_saver,
+                workflow_run_id=run_id,
+                expected_status=WorkflowStatus.RUNNING,
+                expected_worker_id="crashed-exec-2",
+                cancellation_requested=False,
+                current_stage=None,
+                before_finalize_recovery=crash_before_fin,
+            )
+        # Old gen_c is already revoked
+        with pytest.raises(LeaseLostError):
+            await FencedCheckpointSaver(raw_saver, expected_generation=gen_c).aput(
+                {"configurable": {"thread_id": str(run_id), "checkpoint_ns": ""}},
+                empty_checkpoint(),
+                {"source": "loop", "step": 3, "parents": {}},
+                {},
+            )
+
+    with session_factory() as db:
+        wf = WorkflowRepository(db).get_by_id(run_id)
+        assert wf is not None
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+    await r2.recover_on_startup()
+    with session_factory() as db:
+        wf = WorkflowRepository(db).get_by_id(run_id)
+        assert wf is not None
+        assert wf.status == WorkflowStatus.PENDING
+
+    # Test E: Expired execution cannot start even if worker_id matches
+    llm_called = False
+
+    def fail_if_called_router() -> ModelRouter:
+        nonlocal llm_called
+        llm_called = True
+        return _mock_router(settings, _make_full_pipeline_transport())
+
+    with session_factory() as db:
+        wf = WorkflowRepository(db).get_by_id(run_id)
+        assert wf is not None
+        wf.status = WorkflowStatus.RUNNING
+        wf.worker_id = "worker-e"
+        wf.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        db.commit()
+
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        gen_before_e = await (
+            await raw_saver.conn.execute(
+                "SELECT generation FROM workflow_fences WHERE thread_id = ?", (str(run_id),)
+            )
+        ).fetchone()
+        assert gen_before_e is not None
+
+    worker_e = WorkflowWorker(
+        session_factory=session_factory,
+        settings=settings,
+        model_router_factory=fail_if_called_router,
+        checkpoint_db_path=ckpt_path,
+        worker_id="worker-e",
+    )
+    await worker_e.execute_workflow_run(run_id, already_claimed=True)
+    assert llm_called is False
+    async with AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as raw_saver:
+        gen_after_e = await (
+            await raw_saver.conn.execute(
+                "SELECT generation FROM workflow_fences WHERE thread_id = ?", (str(run_id),)
+            )
+        ).fetchone()
+        assert gen_after_e == gen_before_e

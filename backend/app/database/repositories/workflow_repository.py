@@ -14,6 +14,7 @@ from app.database.models.workflow_run import WorkflowRun, WorkflowStatus
 ACTIVE_WORKFLOW_STATUSES = (
     WorkflowStatus.PENDING,
     WorkflowStatus.RUNNING,
+    WorkflowStatus.RECOVERING,
     WorkflowStatus.WAITING_FOR_INPUT,
 )
 
@@ -84,12 +85,12 @@ class WorkflowRepository:
         return list(self._db.scalars(stmt).all())
 
     def list_expired_running(self, *, now: datetime | None = None) -> list[WorkflowRun]:
-        """Return RUNNING workflows whose lease is missing or expired."""
+        """Return RUNNING or RECOVERING workflows whose lease is missing or expired."""
         current = now or datetime.now(timezone.utc)
         stmt = (
             select(WorkflowRun)
             .where(
-                WorkflowRun.status == WorkflowStatus.RUNNING,
+                WorkflowRun.status.in_((WorkflowStatus.RUNNING, WorkflowStatus.RECOVERING)),
                 or_(
                     WorkflowRun.lease_expires_at.is_(None),
                     WorkflowRun.lease_expires_at <= current,
@@ -98,6 +99,101 @@ class WorkflowRepository:
             .order_by(WorkflowRun.created_at.asc())
         )
         return list(self._db.scalars(stmt).all())
+
+    def claim_for_recovery(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        recovery_worker_id: str,
+        expected_status: WorkflowStatus,
+        expected_worker_id: str | None,
+        recovery_lease_seconds: float = 30.0,
+        now: datetime | None = None,
+    ) -> bool:
+        """Atomically claim an expired RUNNING or RECOVERING workflow for recovery."""
+        current = now or datetime.now(timezone.utc)
+        lease_until = current + timedelta(seconds=recovery_lease_seconds)
+        worker_cond = (
+            WorkflowRun.worker_id == expected_worker_id
+            if expected_worker_id is not None
+            else WorkflowRun.worker_id.is_(None)
+        )
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == expected_status,
+                WorkflowRun.status.in_((WorkflowStatus.RUNNING, WorkflowStatus.RECOVERING)),
+                worker_cond,
+                or_(
+                    WorkflowRun.lease_expires_at.is_(None),
+                    WorkflowRun.lease_expires_at <= current,
+                ),
+            )
+            .values(
+                status=WorkflowStatus.RECOVERING,
+                worker_id=recovery_worker_id,
+                lease_expires_at=lease_until,
+                heartbeat_at=current,
+                updated_at=current,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        self._db.flush()
+        return True
+
+    def finalize_recovery(
+        self,
+        workflow_run_id: uuid.UUID,
+        *,
+        recovery_worker_id: str,
+        new_status: WorkflowStatus,
+        error_message: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Finalize a RECOVERING workflow only if this recovery worker owns an active lease."""
+        current = now or datetime.now(timezone.utc)
+        run = self.get_by_id(workflow_run_id)
+        if run is None:
+            return False
+
+        errors = list(run.errors)
+        if error_message:
+            errors.append(error_message)
+
+        completed_at = (
+            current
+            if new_status in (WorkflowStatus.FAILED, WorkflowStatus.CANCELLED)
+            else None
+        )
+        stmt = (
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == workflow_run_id,
+                WorkflowRun.status == WorkflowStatus.RECOVERING,
+                WorkflowRun.worker_id == recovery_worker_id,
+                WorkflowRun.lease_expires_at.is_not(None),
+                WorkflowRun.lease_expires_at > current,
+            )
+            .values(
+                status=new_status,
+                worker_id=None,
+                lease_expires_at=None,
+                heartbeat_at=None,
+                errors=errors,
+                completed_at=completed_at,
+                updated_at=current,
+            )
+        )
+        result = self._db.execute(stmt)
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            self._db.rollback()
+            return False
+        self._db.flush()
+        return True
 
     def claim_pending_workflow(
         self,

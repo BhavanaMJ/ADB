@@ -325,80 +325,125 @@ class WorkflowWorker:
             self._wake_event.set()
         return True
 
+    async def recover_candidate(
+        self,
+        checkpointer: AsyncSqliteSaver,
+        *,
+        workflow_run_id: uuid.UUID,
+        expected_status: WorkflowStatus,
+        expected_worker_id: str | None,
+        cancellation_requested: bool,
+        current_stage: str | None,
+        before_advance_generation: Callable[[], Awaitable[None]] | None = None,
+        before_finalize_recovery: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Atomically claim recovery ownership, revoke old generation, and finalize."""
+        with self._session_factory() as db:
+            repo = WorkflowRepository(db)
+            claimed = repo.claim_for_recovery(
+                workflow_run_id,
+                recovery_worker_id=self._worker_id,
+                expected_status=expected_status,
+                expected_worker_id=expected_worker_id,
+                recovery_lease_seconds=self._lease_duration,
+            )
+            if not claimed:
+                return False
+            repo.add_event(
+                workflow_run_id=workflow_run_id,
+                event_type="recovery_started",
+                stage=current_stage,
+                message=f"Recovery ownership acquired by {self._worker_id}",
+            )
+            db.commit()
+
+        if before_advance_generation is not None:
+            await before_advance_generation()
+
+        # Only the holder of recovery ownership may advance the fencing generation.
+        await advance_fencing_generation(checkpointer, str(workflow_run_id))
+
+        if before_finalize_recovery is not None:
+            await before_finalize_recovery()
+
+        if cancellation_requested:
+            target_status = WorkflowStatus.CANCELLED
+            error_msg = None
+            event_type = "status_changed"
+            event_msg = "Expired interrupted workflow cancelled on startup recovery"
+        else:
+            config = {"configurable": {"thread_id": str(workflow_run_id)}}
+            ckpt = await checkpointer.aget_tuple(config)  # type: ignore[arg-type]
+            if ckpt is not None:
+                target_status = WorkflowStatus.PENDING
+                error_msg = None
+                event_type = "recovery_queued"
+                event_msg = (
+                    f"Expired workflow (previous owner={expected_worker_id}) "
+                    "recovered from checkpoint and re-queued as pending"
+                )
+            else:
+                target_status = WorkflowStatus.FAILED
+                error_msg = "Workflow lease expired before a persistent checkpoint was saved"
+                event_type = "error"
+                event_msg = "Expired workflow marked failed: no recoverable checkpoint"
+
+        with self._session_factory() as fin_db:
+            fin_repo = WorkflowRepository(fin_db)
+            finalized = fin_repo.finalize_recovery(
+                workflow_run_id,
+                recovery_worker_id=self._worker_id,
+                new_status=target_status,
+                error_message=error_msg,
+            )
+            if finalized:
+                fin_repo.add_event(
+                    workflow_run_id=workflow_run_id,
+                    event_type=event_type,
+                    stage=current_stage,
+                    message=event_msg,
+                )
+                fin_db.commit()
+            return finalized
+
     async def recover_on_startup(self) -> None:
-        """Revoke old fencing generations first, then reclaim expired workflows."""
+        """Acquire recovery ownership before revoking generations or reclaiming workflows."""
         self._checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
         async with AsyncSqliteSaver.from_conn_string(str(self._checkpoint_db_path)) as checkpointer:
             await ensure_fence_table(checkpointer)
             with self._session_factory() as db:
                 repo = WorkflowRepository(db)
-                expired = repo.list_expired_running()
-                recovered_count = 0
-                for run in expired:
-                    expected_owner = run.worker_id
-                    # Step 1: Atomically revoke the old execution's fencing generation FIRST.
-                    await advance_fencing_generation(checkpointer, str(run.id))
-
-                    if run.cancellation_requested:
-                        if repo.reclaim_expired_workflow(
-                            run.id,
-                            expected_worker_id=expected_owner,
-                            new_status=WorkflowStatus.CANCELLED,
-                        ):
-                            repo.add_event(
-                                workflow_run_id=run.id,
-                                event_type="status_changed",
-                                stage=run.current_stage,
-                                message=(
-                                    "Expired interrupted workflow cancelled on startup recovery"
-                                ),
-                            )
-                            recovered_count += 1
-                        continue
-
-                    config = {"configurable": {"thread_id": str(run.id)}}
-                    ckpt = await checkpointer.aget_tuple(config)  # type: ignore[arg-type]
-                    if ckpt is not None:
-                        if repo.reclaim_expired_workflow(
-                            run.id,
-                            expected_worker_id=expected_owner,
-                            new_status=WorkflowStatus.PENDING,
-                        ):
-                            repo.add_event(
-                                workflow_run_id=run.id,
-                                event_type="recovery_queued",
-                                stage=run.current_stage,
-                                message=(
-                                    f"Expired workflow (previous owner={expected_owner}) "
-                                    "recovered from checkpoint and re-queued as pending"
-                                ),
-                            )
-                            recovered_count += 1
-                    elif repo.reclaim_expired_workflow(
-                        run.id,
-                        expected_worker_id=expected_owner,
-                        new_status=WorkflowStatus.FAILED,
-                        error_message=(
-                            "Workflow lease expired before a persistent checkpoint was saved"
-                        ),
-                    ):
-                        repo.add_event(
-                            workflow_run_id=run.id,
-                            event_type="error",
-                            stage=run.current_stage,
-                            message="Expired workflow marked failed: no recoverable checkpoint",
-                        )
-                        recovered_count += 1
-
-                pending_count = len(repo.list_pending(limit=100))
-                db.commit()
-                if recovered_count or pending_count:
-                    logger.info(
-                        "Startup recovery worker_id=%s reclaimed=%d pending=%d",
-                        self._worker_id,
-                        recovered_count,
-                        pending_count,
+                candidates = [
+                    (
+                        r.id,
+                        r.status,
+                        r.worker_id,
+                        r.cancellation_requested,
+                        r.current_stage,
                     )
+                    for r in repo.list_expired_running()
+                ]
+                pending_count = len(repo.list_pending(limit=100))
+
+            recovered_count = 0
+            for wf_id, exp_status, exp_worker, cancel_req, stage in candidates:
+                if await self.recover_candidate(
+                    checkpointer,
+                    workflow_run_id=wf_id,
+                    expected_status=exp_status,
+                    expected_worker_id=exp_worker,
+                    cancellation_requested=cancel_req,
+                    current_stage=stage,
+                ):
+                    recovered_count += 1
+
+            if recovered_count or pending_count:
+                logger.info(
+                    "Startup recovery worker_id=%s reclaimed=%d pending=%d",
+                    self._worker_id,
+                    recovered_count,
+                    pending_count,
+                )
 
     def claim_next_pending(self) -> uuid.UUID | None:
         """Atomically claim the next persisted PENDING workflow with worker_id and lease."""
@@ -624,8 +669,22 @@ class WorkflowWorker:
                 )
                 db.commit()
                 run = claimed
-            elif run.worker_id != self._worker_id or run.status != WorkflowStatus.RUNNING:
+            elif not repo.verify_and_touch_ownership(
+                workflow_run_id,
+                worker_id=self._worker_id,
+            ):
+                logger.warning(
+                    "Aborted execution start: invalid or expired lease "
+                    "workflow_run_id=%s worker_id=%s",
+                    workflow_run_id,
+                    self._worker_id,
+                )
                 return
+            else:
+                db.commit()
+                run = repo.get_by_id(workflow_run_id)
+                if run is None:
+                    return
 
             project = db.get(Project, run.project_id)
             spec = db.get(DatasetSpecification, run.specification_id)

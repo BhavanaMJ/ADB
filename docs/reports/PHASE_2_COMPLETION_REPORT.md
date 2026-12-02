@@ -50,7 +50,7 @@ Phase 2 transforms ADB into an agent-orchestrated dataset production system whil
 ## 5. Database Models & Migrations Added
 
 - Models: `WorkflowRun` (`workflow_runs` with `worker_id`, `lease_expires_at`, `heartbeat_at`), `AgentRun` (`agent_runs`), `WorkflowEvent` (`workflow_events`) with `WorkflowStatus` enum and `ON DELETE CASCADE` foreign keys.
-- Alembic Migrations: `2272c9b78965_add_workflow_orchestration_tables.py` and `fe8f8eb594e1_add_worker_lease_fields_to_workflow_runs.py` (verified fresh `upgrade head`, `downgrade -1`, `downgrade base`, and `upgrade head`).
+- Alembic Migrations: `2272c9b78965_add_workflow_orchestration_tables.py`, `fe8f8eb594e1_add_worker_lease_fields_to_workflow_runs.py`, and `c418ce68a871_add_recovering_workflow_status.py` (verified fresh `upgrade head`, `downgrade -1`, `downgrade base`, and `upgrade head`).
 
 ---
 
@@ -81,11 +81,11 @@ Added `AgentRegistryPanel.tsx` and `WorkflowPanel.tsx` plus typed client methods
 
 Executed `./scripts/verify.sh` — all 6 stages passed:
 - `ruff check app worker tests`: `All checks passed!`
-- `mypy app worker` (strict): `Success: no issues found in 79 source files`
-- `pytest -v`: **40 passed** in 4.42s
+- `mypy app worker` (strict): `Success: no issues found in 80 source files`
+- `pytest -v`: **41 passed** in 5.01s
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): `Test Files 1 passed (1)`, `Tests 3 passed (3)`
-- `npm run build` (`tsc -b && vite build`): `built in 509ms`
+- `npm run build` (`tsc -b && vite build`): `built cleanly`
 
 ---
 
@@ -123,17 +123,18 @@ Started `uvicorn app.main:app` and `vite` against an isolated temp SQLite DB upg
 
 ### Updated Verification Results
 - `ruff check app worker tests`: `All checks passed!`
-- `mypy app worker` (strict): `Success: no issues found in 79 source files`
-- `pytest -v`: **40 passed** in 4.42s
+- `mypy app worker` (strict): `Success: no issues found in 80 source files`
+- `pytest -v`: **41 passed**
 - `npm run lint` (`eslint .`): Passed (0 errors)
 - `npm test` (`vitest run`): **3 passed**
-- `npm run build` (`tsc -b && vite build`): `built in 509ms`
+- `npm run build` (`tsc -b && vite build`): Passed
 
 ---
 
-## 13. Final Worker Recovery & Atomic Checkpoint Fencing
+## 13. Final Worker Recovery, Coordination & Checkpoint Fencing
 
-- Added `worker_id`, `lease_expires_at`, and `heartbeat_at` to `workflow_runs` via migration `fe8f8eb594e1_add_worker_lease_fields_to_workflow_runs.py`.
-- Implemented atomic lease assignment (`claim_pending_workflow`), periodic lease renewal (`renew_lease` / `_lease_renewal_loop`), immediate `lease_lost_event` cancellation of `graph_task`, atomic DB callback fencing (`add_agent_run_if_owned`, `add_event_if_owned`), and lease-expiry-checked finalization (`complete_owned_workflow`, `fail_owned_workflow`).
-- Implemented atomic `workflow_fences` generation verification inside `FencedCheckpointSaver.aput()` and `aput_writes()` (`BEGIN IMMEDIATE` transaction in `adb_checkpoints.sqlite`), with `recover_on_startup()` revoking the old generation before reclaiming in `adb.db`.
-- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing`, `test_active_execution_lease_loss_cancels_graph_and_fences_callbacks`, and `test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery`.
+- Added `worker_id`, `lease_expires_at`, `heartbeat_at`, and `RECOVERING` status (`fe8f8eb594e1`, `c418ce68a871`).
+- Implemented serialized recovery ownership (`claim_for_recovery` -> `advance_fencing_generation` -> `finalize_recovery`) so stale recovery workers cannot advance generations or overwrite active executions.
+- Validated unexpired lease ownership via `verify_and_touch_ownership()` before starting graph execution or advancing generations in `execute_workflow_run()`.
+- Implemented atomic `workflow_fences` generation verification inside `FencedCheckpointSaver.aput()` and `aput_writes()` (`BEGIN IMMEDIATE` transaction in `adb_checkpoints.sqlite`), immediate `lease_lost_event` cancellation, and atomic DB callback fencing (`add_agent_run_if_owned`, `add_event_if_owned`).
+- Verified via `test_two_worker_active_lease_protection_and_ownership_fencing`, `test_active_execution_lease_loss_cancels_graph_and_fences_callbacks`, `test_atomic_checkpoint_fencing_toctou_race_and_crash_recovery`, and `test_serialized_recovery_ownership_crash_boundaries_and_expired_start`.

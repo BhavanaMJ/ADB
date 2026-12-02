@@ -15,15 +15,18 @@
    - Both `aput()` and `aput_writes()` execute `BEGIN IMMEDIATE`, verify `workflow_fences.generation == expected_generation`, and write to `checkpoints` / `writes` **in the exact same SQLite transaction**. Stale generations raise `LeaseLostError` and roll back without modifying the last committed checkpoint.
 6. Final status updates (`complete_owned_workflow()`, `fail_owned_workflow()`) require `worker_id == self._worker_id`, `status == 'running'`, and `lease_expires_at > now`, clearing ownership fields upon completion.
 
-## 3. Startup Recovery & Ordering
+## 3. Serialized Recovery Ownership & Crash Boundaries
 
-- On `start()`, `WorkflowWorker.recover_on_startup()` queries **only** `list_expired_running()` (`status == 'running'` and `lease_expires_at <= now` or `NULL`). Workflows with a valid, unexpired lease are never touched.
-- Recovery strictly follows this order:
-  1. Identify an expired workflow in `adb.db`.
-  2. Atomically revoke the old execution's fencing generation in `adb_checkpoints.sqlite` (`advance_fencing_generation(thread_id)`).
-  3. Atomically reclaim the workflow in `adb.db` (`reclaim_expired_workflow()`).
-  4. Only then allow a new worker to claim the workflow, advance its own generation, and resume from the last committed checkpoint.
-- If a crash occurs between step 2 and step 3, the old worker's generation is already revoked (preventing stale checkpoint writes) and the expired workflow remains `RUNNING` in `adb.db` so the next recovery pass safely reclaims it.
+- On `start()`, `WorkflowWorker.recover_on_startup()` queries `list_expired_running()` (`status IN ('running', 'recovering')` and `lease_expires_at <= now` or `NULL`). Workflows with a valid, unexpired lease are never touched.
+- Recovery strictly follows this serialized ownership protocol:
+  1. **Acquire Recovery Ownership (`adb.db`):** Atomically transition `RUNNING`/`RECOVERING` (with matching observed status/owner and expired lease) to `status='recovering'`, `worker_id=recovery_worker_id`, and a recovery `lease_expires_at` via `claim_for_recovery()`. A stale recovery worker fails this conditional update and exits without touching `workflow_fences`.
+  2. **Advance Fencing Generation (`adb_checkpoints.sqlite`):** Only the holder of `RECOVERING` ownership calls `advance_fencing_generation(thread_id)`.
+  3. **Finalize Recovery (`adb.db`):** Conditionally transition `status='recovering'` (only if `worker_id == recovery_worker_id` and recovery lease is unexpired) to `pending`, `failed`, or `cancelled` via `finalize_recovery()`.
+- **Crash Boundaries:**
+  - *Before `claim_for_recovery()`:* Row remains expired `RUNNING`; next recovery worker claims it.
+  - *After `claim_for_recovery()`, before `advance_fencing_generation()`:* Row is `RECOVERING` (cannot be claimed for normal `PENDING` execution); after recovery lease expiry, another recovery worker claims it.
+  - *After `advance_fencing_generation()`, before `finalize_recovery()`:* Old execution generation is already revoked; after recovery lease expiry, another recovery worker advances generation again and finalizes cleanly.
+- **Execution-Start Validation:** Before `execute_workflow_run()` advances `workflow_fences` or starts `renew_task` / `graph_task`, it calls `verify_and_touch_ownership()` in SQLite (`status='running'`, `worker_id == self._worker_id`, `lease_expires_at > now`), aborting immediately if ownership is invalid or expired.
 
 ## 4. Limitations
 
