@@ -1,6 +1,7 @@
 """Durable background worker with atomic SQLite checkpoint fencing and lease recovery."""
 
 import asyncio
+import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -22,11 +23,13 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.acquisition.models import AcquisitionStatus
 from app.agents import AgentExecutionContext, AgentResult
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.database.models import DatasetSpecification, Project, WorkflowStatus
 from app.database.repositories import WorkflowRepository
+from app.database.repositories.acquisition_repository import AcquisitionRepository
 from app.database.session import get_session_factory
 from app.llm import ModelRouter, get_model_router
 from app.registries import PromptRegistry, SchemaRegistry, TemplateRegistry
@@ -748,6 +751,103 @@ class WorkflowWorker:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake_event.wait(), timeout=self._poll_interval)
 
+    def _load_verified_acquired_sources(
+        self,
+        *,
+        db: Session,
+        project: Project,
+        raw_item_ids: list[str],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None]:
+        """Load persisted acquired items and verify asset SHA-256 integrity before execution."""
+        if not raw_item_ids:
+            return [], None, None
+
+        acq_repo = AcquisitionRepository(db)
+        storage_service = build_storage_service(self._settings)
+        verified_items: list[dict[str, Any]] = []
+        run_ids: list[str] = []
+        item_ids_out: list[str] = []
+        license_statuses: dict[str, int] = {}
+
+        for raw_id in raw_item_ids:
+            try:
+                item_uuid = uuid.UUID(str(raw_id))
+            except ValueError:
+                return [], None, f"Invalid acquired_source_item_id {raw_id!r} on workflow run."
+
+            item = acq_repo.get_item(item_uuid)
+            if item is None or item.project_id != project.id:
+                return (
+                    [],
+                    None,
+                    f"Acquired source item {raw_id} not found for project {project.id}.",
+                )
+            if item.acquisition_status != AcquisitionStatus.ACQUIRED.value:
+                return (
+                    [],
+                    None,
+                    f"Acquired source item {raw_id} has invalid status "
+                    f"{item.acquisition_status!r}.",
+                )
+            if (
+                not item.provenance_metadata
+                or not item.relative_storage_path
+                or not item.file_checksum
+            ):
+                return [], None, f"Acquired source item {raw_id} lacks provenance or checksum."
+
+            try:
+                asset_bytes = storage_service.read_file(project.slug, item.relative_storage_path)
+            except Exception as exc:
+                return (
+                    [],
+                    None,
+                    f"Failed reading acquired asset {item.relative_storage_path!r}: {exc}",
+                )
+            actual_sha = hashlib.sha256(asset_bytes).hexdigest()
+            if actual_sha != item.file_checksum:
+                return (
+                    [],
+                    None,
+                    f"Checksum mismatch for acquired item {raw_id}: "
+                    f"expected {item.file_checksum}, got {actual_sha}.",
+                )
+
+            lic_status = item.license_evidence_status
+            license_statuses[lic_status] = license_statuses.get(lic_status, 0) + 1
+            run_id_str = str(item.acquisition_run_id)
+            if run_id_str not in run_ids:
+                run_ids.append(run_id_str)
+            item_ids_out.append(str(item.id))
+
+            verified_items.append(
+                {
+                    "verified_persisted": True,
+                    "source_item_id": str(item.id),
+                    "acquisition_run_id": run_id_str,
+                    "provider": item.provider,
+                    "provider_item_id": item.provider_item_id,
+                    "title": item.title[:200],
+                    "creator": item.creator,
+                    "source_page_url": item.source_page_url,
+                    "relative_storage_path": item.relative_storage_path,
+                    "provenance_path": item.provenance_path,
+                    "file_checksum": item.file_checksum,
+                    "license_evidence_status": lic_status,
+                    "rights_review_required": bool(item.rights_review_required),
+                }
+            )
+
+        summary = {
+            "acquisition_run_ids": run_ids,
+            "acquired_item_ids": item_ids_out,
+            "license_evidence_statuses": license_statuses,
+            "rights_review_required": True,
+            "commercial_ready": False,
+            "release_ready": False,
+        }
+        return verified_items, summary, None
+
     def _build_context(self) -> AgentExecutionContext:
         schema_registry = SchemaRegistry(self._settings.resolved_schemas_dir)
         template_registry = TemplateRegistry(
@@ -842,6 +942,20 @@ class WorkflowWorker:
                 db.commit()
                 return
 
+            acquired_sources, provenance_summary, acq_error = self._load_verified_acquired_sources(
+                db=db,
+                project=project,
+                raw_item_ids=list(run.acquired_source_item_ids or []),
+            )
+            if acq_error is not None:
+                repo.fail_owned_workflow(
+                    workflow_run_id,
+                    worker_id=self._worker_id,
+                    error_message=acq_error,
+                )
+                db.commit()
+                return
+
             initial_state: WorkflowGraphState = {
                 "workflow_run_id": str(run.id),
                 "project_id": str(project.id),
@@ -860,6 +974,8 @@ class WorkflowWorker:
                 "configured_sources": list(
                     spec.generation_configuration.get("configured_sources") or []
                 ),
+                "acquired_sources": acquired_sources,
+                "provenance_summary": provenance_summary,
                 "batch_size": int(spec.generation_configuration.get("batch_size") or 5),
                 "status": "running",
                 "current_stage": run.current_stage,

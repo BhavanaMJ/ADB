@@ -11,6 +11,7 @@ import type {
 
 interface AcquisitionPanelProps {
   projectId: string;
+  onHistoryUpdated?: () => void;
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -22,7 +23,10 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-export function AcquisitionPanel({ projectId }: AcquisitionPanelProps) {
+export function AcquisitionPanel({
+  projectId,
+  onHistoryUpdated,
+}: AcquisitionPanelProps) {
   const [providers, setProviders] = useState<ProviderDescriptor[]>([]);
   const [mode, setMode] = useState<"search" | "import">("search");
   const [providerId, setProviderId] = useState("openverse");
@@ -59,6 +63,7 @@ export function AcquisitionPanel({ projectId }: AcquisitionPanelProps) {
       ]);
       setRuns(Array.isArray(runsData) ? runsData : []);
       setItems(Array.isArray(itemsData) ? itemsData : []);
+      onHistoryUpdated?.();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load acquisition history"

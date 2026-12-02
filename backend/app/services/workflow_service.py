@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.acquisition.models import AcquisitionStatus
 from app.agents import AgentName
 from app.database.models import AgentRun, WorkflowEvent, WorkflowRun, WorkflowStatus
 from app.database.repositories import (
@@ -14,6 +15,7 @@ from app.database.repositories import (
     ProjectRepository,
     WorkflowRepository,
 )
+from app.database.repositories.acquisition_repository import AcquisitionRepository
 from worker import WorkflowWorker
 
 
@@ -34,6 +36,7 @@ class WorkflowStartRequest(BaseModel):
 
     specification_id: uuid.UUID
     max_revisions: int = Field(default=2, ge=0, le=5)
+    acquired_source_item_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
 class WorkflowDecisionRequest(BaseModel):
@@ -91,6 +94,7 @@ class WorkflowRunResponse(BaseModel):
     warnings: list[str]
     errors: list[str]
     output_summary: dict[str, Any]
+    acquired_source_item_ids: list[str] = Field(default_factory=list)
     started_at: datetime | None
     completed_at: datetime | None
     created_at: datetime
@@ -118,6 +122,7 @@ def _to_run_response(run: WorkflowRun) -> WorkflowRunResponse:
         warnings=run.warnings,
         errors=run.errors,
         output_summary=run.output_summary,
+        acquired_source_item_ids=list(run.acquired_source_item_ids or []),
         started_at=run.started_at,
         completed_at=run.completed_at,
         created_at=run.created_at,
@@ -167,6 +172,7 @@ class WorkflowService:
         self._projects = ProjectRepository(db)
         self._specs = DatasetSpecRepository(db)
         self._workflows = WorkflowRepository(db)
+        self._acquisitions = AcquisitionRepository(db)
 
     def start_workflow(
         self,
@@ -194,10 +200,39 @@ class WorkflowService:
                 f"An active workflow ({active.id}) already exists for specification {spec.id}"
             )
 
+        # Validate explicitly selected acquired source items (must belong to project,
+        # have status="acquired", provenance metadata, storage path, and checksum).
+        validated_item_ids: list[str] = []
+        seen_item_ids: set[uuid.UUID] = set()
+        for item_id in payload.acquired_source_item_ids:
+            if item_id in seen_item_ids:
+                continue
+            seen_item_ids.add(item_id)
+            item = self._acquisitions.get_item(item_id)
+            if item is None or item.project_id != project_id:
+                raise InvalidWorkflowTransitionError(
+                    f"Acquired source item {item_id} not found for project {project_id}."
+                )
+            if item.acquisition_status != AcquisitionStatus.ACQUIRED.value:
+                raise InvalidWorkflowTransitionError(
+                    f"Source item {item_id} has status {item.acquisition_status!r}; "
+                    "only 'acquired' items can be attached to a workflow."
+                )
+            if (
+                not item.provenance_metadata
+                or not item.relative_storage_path
+                or not item.file_checksum
+            ):
+                raise InvalidWorkflowTransitionError(
+                    f"Source item {item_id} lacks complete provenance, storage path, or checksum."
+                )
+            validated_item_ids.append(str(item.id))
+
         run = self._workflows.create_workflow_run(
             project_id=project_id,
             specification_id=payload.specification_id,
             max_revisions=payload.max_revisions,
+            acquired_source_item_ids=validated_item_ids,
         )
         self._workflows.add_event(
             workflow_run_id=run.id,

@@ -152,14 +152,17 @@ class ResearcherAgent(BaseAgent[ResearcherOutput]):
         gaps = list(parsed.get("gaps") or [])
         warnings: list[str] = []
 
-        # Incorporate actual persisted acquisition records when explicitly selected.
+        # Incorporate ONLY worker-verified persisted acquisition records.
         persisted_records: list[ResearchSourceRecord] = []
         for acq in data.acquired_sources:
-            if not isinstance(acq, dict):
+            if not isinstance(acq, dict) or acq.get("verified_persisted") is not True:
                 continue
-            prov_id = str(acq.get("provider_item_id") or acq.get("id") or "").strip()
-            provider_name = str(acq.get("provider") or "unknown").strip()
-            if not prov_id:
+            prov_id = str(acq.get("provider_item_id") or "").strip()
+            source_item_id = str(acq.get("source_item_id") or "").strip()
+            acq_run_id = str(acq.get("acquisition_run_id") or "").strip()
+            checksum = str(acq.get("file_checksum") or acq.get("sha256") or "").strip()
+            provider_name = str(acq.get("provider") or "").strip()
+            if not (prov_id and source_item_id and acq_run_id and checksum and provider_name):
                 continue
             lic_status = str(acq.get("license_evidence_status") or "unknown")
             persisted_records.append(

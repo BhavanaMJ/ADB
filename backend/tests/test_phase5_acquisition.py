@@ -257,8 +257,12 @@ def test_ssrf_url_validation_redirects_and_download_integrity(tmp_path: Path) ->
     seen_auth_on_second_host: list[str | None] = []
 
     def _redirect_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "upload.wikimedia.org":
+        assert request.url.host == "93.184.216.34"
+        if request.headers.get("Host") == "upload.wikimedia.org":
+            assert request.extensions.get("sni_hostname") == "upload.wikimedia.org"
             return httpx.Response(302, headers={"Location": "https://cdn.example.org/final.jpg"})
+        assert request.headers.get("Host") == "cdn.example.org"
+        assert request.extensions.get("sni_hostname") == "cdn.example.org"
         seen_auth_on_second_host.append(request.headers.get("Authorization"))
         return httpx.Response(
             200,
@@ -521,7 +525,7 @@ def test_end_to_end_acquisition_provenance_api_researcher_and_export(tmp_path: P
         assert a_resp.status_code == 201
         run_data = a_resp.json()
         assert run_data["acquired_count"] == 1
-        assert downloaded_urls == ["https://upload.wikimedia.org/selected.png"]
+        assert downloaded_urls == ["https://93.184.216.34/selected.png"]
         item_id = run_data["items"][0]["id"]
         expected_sha = hashlib.sha256(b"\x89PNG\r\n\x1a\nfake-png-bytes").hexdigest()
         assert run_data["items"][0]["file_checksum"] == expected_sha
@@ -605,7 +609,7 @@ def test_end_to_end_acquisition_provenance_api_researcher_and_export(tmp_path: P
                 dataset_name="AcqDS",
                 dataset_type="qa-pairs",
                 description="Test",
-                acquired_sources=[prov_json],
+                acquired_sources=[{**prov_json, "verified_persisted": True}],
             ),
             ctx,
         )
@@ -655,3 +659,587 @@ def test_end_to_end_acquisition_provenance_api_researcher_and_export(tmp_path: P
 
     engine.dispose()
     _ = uuid.uuid4()
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 5 Final Corrections Regression & Integration Tests
+# ---------------------------------------------------------------------------
+
+
+def test_provenance_trust_rejects_fabricated_items_and_mismatches(tmp_path: Path) -> None:
+    """API and service reject fabricated selected_items, unknown IDs, cross-project & dupes."""
+    settings = Settings(adb_workspace_root=tmp_path, rate_limit_enabled=False)
+    settings.resolved_projects_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'trust.db'}")
+    Base.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    def _override_db() -> Generator[Session, None, None]:
+        db = sf()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    storage = StorageService(LocalStorage(settings.resolved_projects_dir))
+
+    def _ov_search(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result_count": 1,
+                "results": [
+                    {
+                        "id": "real-1",
+                        "title": "Server Title",
+                        "creator": "Server Creator",
+                        "url": "https://upload.wikimedia.org/real.png",
+                        "license": "by",
+                        "license_version": "4.0",
+                    }
+                ],
+            },
+        )
+
+    def _media_dl(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"png-bytes",
+            headers={"Content-Type": "image/png", "Content-Length": "9"},
+        )
+
+    registry = ProviderRegistry()
+    registry.register(OpenverseProvider(client_factory=_make_mock_client_factory(_ov_search)))
+    downloader = SafeHttpDownloader(
+        dns_resolver=_public_dns,
+        client_factory=_make_mock_client_factory(_media_dl),
+    )
+
+    from fastapi import Depends
+
+    from app.api import acquisition as acq_api
+
+    worker = WorkflowWorker(settings=settings, session_factory=sf, enable_polling=False)
+    app = create_app(worker=worker, settings_override=settings)
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    def _acq_dep(db: Session = Depends(get_db)) -> AcquisitionService:
+        return AcquisitionService(
+            db=db, storage=storage, settings=settings, registry=registry, downloader=downloader
+        )
+
+    app.dependency_overrides[acq_api.get_acquisition_service] = _acq_dep
+
+    with sf() as db:
+        proj_a = ProjectService(db=db, storage=storage).create_project(
+            ProjectCreateRequest(name="Proj A", category="qa")
+        )
+        proj_b = ProjectService(db=db, storage=storage).create_project(
+            ProjectCreateRequest(name="Proj B", category="qa")
+        )
+
+    with TestClient(app) as client:
+        s_resp = client.post(
+            f"/api/v1/projects/{proj_a.id}/acquisition/search",
+            json={"provider": "openverse", "query": "test"},
+        )
+        assert s_resp.status_code == 200
+        search_id = s_resp.json()["search_id"]
+
+        # Fabricated selected_items rejected with 422 (extra="forbid")
+        r_fab = client.post(
+            f"/api/v1/projects/{proj_a.id}/acquisition/runs",
+            json={
+                "provider": "openverse",
+                "search_id": search_id,
+                "selected_provider_item_ids": ["real-1"],
+                "selected_items": [{"provider": "openverse", "provider_item_id": "fake"}],
+            },
+        )
+        assert r_fab.status_code == 422
+
+        # Unknown provider_item_id rejected
+        r_unk = client.post(
+            f"/api/v1/projects/{proj_a.id}/acquisition/runs",
+            json={
+                "provider": "openverse",
+                "search_id": search_id,
+                "selected_provider_item_ids": ["nonexistent"],
+            },
+        )
+        assert r_unk.status_code == 400
+
+        # Search ID from project A rejected on project B
+        r_cross = client.post(
+            f"/api/v1/projects/{proj_b.id}/acquisition/runs",
+            json={
+                "provider": "openverse",
+                "search_id": search_id,
+                "selected_provider_item_ids": ["real-1"],
+            },
+        )
+        assert r_cross.status_code == 400
+
+        # Provider mismatch rejected
+        r_mismatch = client.post(
+            f"/api/v1/projects/{proj_a.id}/acquisition/runs",
+            json={
+                "provider": "wikimedia",
+                "search_id": search_id,
+                "selected_provider_item_ids": ["real-1"],
+            },
+        )
+        assert r_mismatch.status_code == 400
+
+        # Duplicate selected IDs rejected deterministically
+        r_dup = client.post(
+            f"/api/v1/projects/{proj_a.id}/acquisition/runs",
+            json={
+                "provider": "openverse",
+                "search_id": search_id,
+                "selected_provider_item_ids": ["real-1", "real-1"],
+            },
+        )
+        assert r_dup.status_code == 400
+
+        # Valid acquisition uses ONLY server-persisted metadata
+        r_ok = client.post(
+            f"/api/v1/projects/{proj_a.id}/acquisition/runs",
+            json={
+                "provider": "openverse",
+                "search_id": search_id,
+                "selected_provider_item_ids": ["real-1"],
+            },
+        )
+        assert r_ok.status_code == 201
+        item_id = r_ok.json()["items"][0]["id"]
+        prov = client.get(
+            f"/api/v1/projects/{proj_a.id}/acquisition/items/{item_id}/provenance"
+        ).json()
+        assert prov["creator"] == "Server Creator"
+        assert prov["title"] == "Server Title"
+
+    engine.dispose()
+
+
+def test_dns_pinning_rebinding_ipv6_and_wall_clock_deadline(tmp_path: Path) -> None:
+    """DNS is pinned on actual connection, mixed/rebound IPs fail, and deadlines abort trickles."""
+    allowed = {"upload.wikimedia.org", "cdn.example.org"}
+
+    # 1. Mixed public + private DNS answer is rejected
+    def _mixed_dns(_host: str, port: int) -> list[Any]:
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", port)),
+        ]
+
+    with pytest.raises(SSRFProtectionError, match="forbidden"):
+        validate_download_url(
+            "https://upload.wikimedia.org/a.png",
+            allowed_hosts=allowed,
+            dns_resolver=_mixed_dns,
+        )
+
+    # 2. IPv6 public validation formats bracketed pinned_url
+    def _ipv6_dns(_host: str, port: int) -> list[Any]:
+        return [
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("2606:2800:220:1:248:1893:25c8:1946", port, 0, 0),
+            )
+        ]
+
+    v6 = validate_download_url(
+        "https://upload.wikimedia.org/v6.png",
+        allowed_hosts=allowed,
+        dns_resolver=_ipv6_dns,
+    )
+    assert v6.pinned_url.startswith("https://[2606:2800:220:1:248:1893:25c8:1946]/")
+    assert v6.host_header == "upload.wikimedia.org"
+
+    # 3. DNS rebinding defense: 1st resolve returns public IP, 2nd would return 127.0.0.1;
+    # transport connects directly to pinned public IP and preserves Host + SNI!
+    dns_calls = 0
+
+    def _rebinding_dns(_host: str, port: int) -> list[Any]:
+        nonlocal dns_calls
+        dns_calls += 1
+        ip = "93.184.216.34" if dns_calls == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    observed_connect_hosts: list[str] = []
+    observed_sni: list[str | None] = []
+    observed_host_hdrs: list[str | None] = []
+
+    def _pin_handler(request: httpx.Request) -> httpx.Response:
+        observed_connect_hosts.append(request.url.host)
+        observed_sni.append(request.extensions.get("sni_hostname"))
+        observed_host_hdrs.append(request.headers.get("Host"))
+        return httpx.Response(
+            200, content=b"ok", headers={"Content-Type": "image/png", "Content-Length": "2"}
+        )
+
+    dl = SafeHttpDownloader(
+        dns_resolver=_rebinding_dns,
+        client_factory=_make_mock_client_factory(_pin_handler),
+    )
+    res = dl.download_to_temp("https://upload.wikimedia.org/pin.png", allowed_hosts=allowed)
+    try:
+        assert dns_calls == 1
+        assert observed_connect_hosts == ["93.184.216.34"]
+        assert observed_sni == ["upload.wikimedia.org"]
+        assert observed_host_hdrs == ["upload.wikimedia.org"]
+        assert res.pinned_ip == "93.184.216.34"
+    finally:
+        res.temp_path.unlink(missing_ok=True)
+
+    # 4. Slow-trickle response exceeding wall-clock deadline aborts & cleans temp file
+    ticks = iter([0.0, 0.1, 5.0])  # exceeds total_timeout=1.0 during streaming
+
+    class _SlowStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            yield b"chunk-1"
+            yield b"chunk-2"
+
+    def _trickle_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_SlowStream(),
+            headers={"Content-Type": "image/png"},
+        )
+
+    dl_slow = SafeHttpDownloader(
+        total_timeout=1.0,
+        dns_resolver=_public_dns,
+        client_factory=_make_mock_client_factory(_trickle_handler),
+        clock=lambda: next(ticks, 10.0),
+    )
+    before_parts = set(Path("/tmp").glob("adb_acq_*.part"))
+    with pytest.raises(DownloadIntegrityError, match="wall-clock deadline"):
+        dl_slow.download_to_temp("https://upload.wikimedia.org/slow.png", allowed_hosts=allowed)
+    after_parts = set(Path("/tmp").glob("adb_acq_*.part"))
+    assert after_parts == before_parts
+    _ = tmp_path
+
+
+def test_real_workflow_worker_integration_with_acquired_sources(tmp_path: Path) -> None:
+    """Real WorkflowService -> WorkflowWorker -> Researcher/Synthesizer -> Export integration."""
+    import asyncio
+
+    from app.api.schemas import DatasetSpecCreateRequest
+    from app.database.models.workflow_run import WorkflowRun
+    from app.llm import ModelRouter
+    from app.services.workflow_service import (
+        InvalidWorkflowTransitionError,
+        WorkflowService,
+        WorkflowStartRequest,
+    )
+
+    settings = Settings(adb_workspace_root=tmp_path, rate_limit_enabled=False)
+    settings.resolved_projects_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'wf_acq.db'}")
+    Base.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    storage = StorageService(LocalStorage(settings.resolved_projects_dir))
+
+    def _ov_search(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result_count": 1,
+                "results": [
+                    {
+                        "id": "wf-item-1",
+                        "title": "Real Acquired Source",
+                        "creator": "Curator Z",
+                        "foreign_landing_url": "https://openverse.org/image/wf-item-1",
+                        "url": "https://upload.wikimedia.org/wf1.png",
+                        "license": "by",
+                        "license_version": "4.0",
+                        "filetype": "image/png",
+                    }
+                ],
+            },
+        )
+
+    def _media_dl(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"\x89PNG\r\n\x1a\nwf-asset",
+            headers={"Content-Type": "image/png", "Content-Length": "16"},
+        )
+
+    registry = ProviderRegistry()
+    registry.register(OpenverseProvider(client_factory=_make_mock_client_factory(_ov_search)))
+    downloader = SafeHttpDownloader(
+        dns_resolver=_public_dns,
+        client_factory=_make_mock_client_factory(_media_dl),
+    )
+
+    class _DeterministicRouter(ModelRouter):
+        def __init__(self) -> None:
+            pass
+
+        async def route(self, request: Any, structured: bool = False) -> LLMResponse:
+            _ = structured
+            agent = str((request.metadata or {}).get("agent") or "")
+            if agent == "planner":
+                parsed: dict[str, Any] = {
+                    "needs_clarification": False,
+                    "clarification_questions": [],
+                    "recommended_schema_id": "qa-pairs",
+                    "recommended_schema_version": "v1",
+                    "recommended_template_id": "qa-pairs",
+                    "stages": [{"name": "gen", "objective": "gen", "expected_output": "rows"}],
+                }
+            elif agent == "researcher":
+                parsed = {"sources": [], "unresolved_licensing_questions": [], "gaps": []}
+            elif agent == "synthesizer":
+                # Even if LLM attempts to claim "sourced", synthesizer forces "synthetic".
+                parsed = {
+                    "records": [
+                        {
+                            "record_id": "syn-1",
+                            "question": "What is solar PV?",
+                            "answer": "Photovoltaic power.",
+                            "category": "energy",
+                            "origin": "sourced",
+                        }
+                    ]
+                }
+            elif agent == "reviewer":
+                parsed = {"review_status": "passed", "findings": []}
+            else:
+                parsed = {}
+            return LLMResponse(
+                provider=LLMProviderName.OLLAMA,
+                model="stub",
+                content="{}",
+                parsed_json=parsed,
+                usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                duration_ms=1.0,
+            )
+
+    # Use repo's real prompts/schemas/templates while keeping projects_dir in tmp_path
+    repo_root = Path(__file__).resolve().parents[2]
+    wf_settings = Settings(
+        adb_workspace_root=tmp_path,
+        prompts_dir=str(repo_root / "prompts"),
+        schemas_dir=str(repo_root / "schemas"),
+        dataset_templates_dir=str(repo_root / "dataset_templates"),
+        rate_limit_enabled=False,
+    )
+    worker = WorkflowWorker(
+        settings=wf_settings,
+        session_factory=sf,
+        model_router_factory=_DeterministicRouter,
+        enable_polling=False,
+    )
+
+    with sf() as db:
+        proj_svc = ProjectService(db=db, storage=storage)
+        proj = proj_svc.create_project(ProjectCreateRequest(name="WF Acq", category="qa"))
+        other_proj = proj_svc.create_project(
+            ProjectCreateRequest(name="Other Proj", category="qa")
+        )
+        spec = proj_svc.create_specification(
+            proj.id,
+            DatasetSpecCreateRequest(
+                dataset_name="WF_Acq_DS",
+                dataset_type="qa-pairs",
+                description="Acquired source grounded dataset",
+                target_size=1,
+                schema_definition={"schema_id": "qa-pairs", "version": "v1"},
+                generation_configuration={"batch_size": 1},
+            ),
+        )
+        acq_svc = AcquisitionService(
+            db=db, storage=storage, settings=wf_settings, registry=registry, downloader=downloader
+        )
+        search_res = acq_svc.search_sources(
+            project_id=proj.id,
+            request=SourceSearchRequest(provider="openverse", query="solar"),
+        )
+        assert search_res.search_id is not None
+        acq_run = acq_svc.acquire_selected(
+            project_id=proj.id,
+            provider_id="openverse",
+            search_id=search_res.search_id,
+            selected_provider_item_ids=["wf-item-1"],
+        )
+        acq_item_id = acq_run.items[0].id
+
+        # Acquire an item in other_proj -> must be rejected if attached to proj's workflow
+        other_search = acq_svc.search_sources(
+            project_id=other_proj.id,
+            request=SourceSearchRequest(provider="openverse", query="solar"),
+        )
+        assert other_search.search_id is not None
+        other_acq = acq_svc.acquire_selected(
+            project_id=other_proj.id,
+            provider_id="openverse",
+            search_id=other_search.search_id,
+            selected_provider_item_ids=["wf-item-1"],
+        )
+        other_item_id = other_acq.items[0].id
+
+        wf_svc = WorkflowService(db=db, worker=worker)
+        with pytest.raises(InvalidWorkflowTransitionError, match="not found for project"):
+            wf_svc.start_workflow(
+                proj.id,
+                WorkflowStartRequest(
+                    specification_id=spec.id,
+                    acquired_source_item_ids=[other_item_id],
+                ),
+            )
+
+        wf_run = wf_svc.start_workflow(
+            proj.id,
+            WorkflowStartRequest(
+                specification_id=spec.id,
+                max_revisions=0,
+                acquired_source_item_ids=[acq_item_id],
+            ),
+        )
+        assert wf_run.acquired_source_item_ids == [str(acq_item_id)]
+
+    # Execute via real WorkflowWorker
+    asyncio.run(worker.execute_workflow_run(wf_run.id))
+
+    with sf() as db:
+        persisted = db.get(WorkflowRun, wf_run.id)
+        assert persisted is not None
+        assert not persisted.errors, f"status={persisted.status} errors={persisted.errors}"
+        assert persisted.acquired_source_item_ids == [str(acq_item_id)]
+        research_runs = [a for a in persisted.agent_runs if a.agent_name == "researcher"]
+        assert len(research_runs) == 1
+        assert research_runs[0].output_summary["retrieval_performed"] is True
+        assert research_runs[0].output_summary["sources"][0]["retrieval_status"] == "acquired"
+        assert research_runs[0].output_summary["sources"][0]["identifier"] == "wf-item-1"
+
+        synth_runs = [a for a in persisted.agent_runs if a.agent_name == "synthesizer"]
+        assert len(synth_runs) == 1
+        assert synth_runs[0].output_summary["accepted_count"] == 1
+
+    engine.dispose()
+
+
+def test_acquisition_storage_db_compensation_and_parser_limits(tmp_path: Path) -> None:
+    """Storage/DB failures roll back cleanly without orphans; parser enforces row limits early."""
+    settings = Settings(adb_workspace_root=tmp_path, rate_limit_enabled=False)
+    settings.resolved_projects_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'comp.db'}")
+    Base.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    storage = StorageService(LocalStorage(settings.resolved_projects_dir))
+
+    def _ov_search(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result_count": 2,
+                "results": [
+                    {
+                        "id": "i1",
+                        "title": "Item 1",
+                        "url": "https://upload.wikimedia.org/i1.png",
+                        "filetype": "image/png",
+                    },
+                    {
+                        "id": "i2",
+                        "title": "Item 2",
+                        "url": "https://upload.wikimedia.org/i2.png",
+                        "filetype": "image/png",
+                    },
+                ],
+            },
+        )
+
+    def _media_dl(req: httpx.Request) -> httpx.Response:
+        body = b"img-1" if "i1" in str(req.url) else b"img-2"
+        return httpx.Response(
+            200, content=body, headers={"Content-Type": "image/png", "Content-Length": "5"}
+        )
+
+    registry = ProviderRegistry()
+    registry.register(OpenverseProvider(client_factory=_make_mock_client_factory(_ov_search)))
+    downloader = SafeHttpDownloader(
+        dns_resolver=_public_dns, client_factory=_make_mock_client_factory(_media_dl)
+    )
+
+    with sf() as db:
+        proj = ProjectService(db=db, storage=storage).create_project(
+            ProjectCreateRequest(name="Comp Proj", category="qa")
+        )
+        svc = AcquisitionService(
+            db=db, storage=storage, settings=settings, registry=registry, downloader=downloader
+        )
+        s_res = svc.search_sources(
+            project_id=proj.id,
+            request=SourceSearchRequest(provider="openverse", query="q"),
+        )
+        assert s_res.search_id is not None
+
+        # 1. Fail DB commit on local import -> all created files rolled back
+        orig_commit = db.commit
+        db.commit = lambda: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]
+        with pytest.raises(LocalImportError, match="rolled back"):
+            svc.import_local_dataset(
+                project_id=proj.id,
+                filename="rollback.csv",
+                raw_bytes=b"q,a\n1,2\n",
+            )
+        db.commit = orig_commit  # type: ignore[method-assign]
+        acq_files = [
+            f for f in storage.list_files(proj.slug, "01_research/acquisitions")
+            if "/searches/" not in f.relative_path
+        ]
+        assert acq_files == []
+
+        # 2. Fail writing manifest on provider acquisition -> all run files rolled back
+        orig_save = storage.save_file
+
+        def _fail_manifest(
+            project_slug: str, relative_path: str, content: bytes | str, *, overwrite: bool = False
+        ) -> Any:
+            if relative_path.endswith("provenance_manifest.json"):
+                raise OSError("disk full")
+            return orig_save(project_slug, relative_path, content, overwrite=overwrite)
+
+        storage.save_file = _fail_manifest  # type: ignore[method-assign]
+        with pytest.raises(Exception, match="rolled back"):
+            svc.acquire_selected(
+                project_id=proj.id,
+                provider_id="openverse",
+                search_id=s_res.search_id,
+                selected_provider_item_ids=["i1"],
+            )
+        storage.save_file = orig_save  # type: ignore[method-assign]
+        acq_files_after = [
+            f for f in storage.list_files(proj.slug, "01_research/acquisitions")
+            if "/searches/" not in f.relative_path
+        ]
+        assert acq_files_after == []
+
+    # 3. Parser incremental row limits & capped malformed warnings
+    importer = LocalDatasetImporter(max_bytes=1024 * 1024, max_rows=3)
+    with pytest.raises(LocalImportError, match="exceeds maximum row limit"):
+        importer.parse_bytes(
+            filename="big.json",
+            raw_bytes=b'[{"a":1},{"a":2},{"a":3},{"a":4}]',
+        )
+    with pytest.raises(LocalImportError, match="exceeds maximum row limit"):
+        importer.parse_bytes(
+            filename="big.jsonl",
+            raw_bytes=b'{"a":1}\n{"a":2}\n{"a":3}\n{"a":4}\n',
+        )
+    many_bad_jsonl = b"\n".join([b"{bad-json"] * 40 + [b'{"a":1}'])
+    parsed_bad = importer.parse_bytes(filename="bad_many.jsonl", raw_bytes=many_bad_jsonl)
+    assert parsed_bad.malformed_row_count == 40
+    assert len(parsed_bad.warnings) == 26  # 25 samples + 1 summary line
+
+    engine.dispose()

@@ -135,11 +135,15 @@ export const apiClient = {
 
   startWorkflow(
     projectId: string,
-    specificationId: string
+    specificationId: string,
+    acquiredSourceItemIds: string[] = []
   ): Promise<WorkflowRun> {
     return request<WorkflowRun>(`/api/v1/projects/${projectId}/workflows`, {
       method: "POST",
-      body: JSON.stringify({ specification_id: specificationId }),
+      body: JSON.stringify({
+        specification_id: specificationId,
+        acquired_source_item_ids: acquiredSourceItemIds,
+      }),
     });
   },
 

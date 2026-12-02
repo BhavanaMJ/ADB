@@ -1,14 +1,16 @@
-"""SSRF protection, URL validation, and bounded streaming download integrity."""
+"""SSRF protection, DNS-pinned HTTPS transport, and bounded streaming integrity."""
 
 import hashlib
 import ipaddress
+import os
 import socket
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -47,17 +49,41 @@ def _host_matches_allowlist(hostname: str, allowed_hosts: set[str]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class ValidatedDestination:
+    """Validated URL paired with its DNS-pinned public IP and original hostname."""
+
+    url: str
+    scheme: str
+    hostname: str
+    port: int
+    pinned_ip: str
+    host_header: str
+    pinned_url: str
+
+
+def _build_pinned_url(url: str, *, pinned_ip: str, port: int, scheme: str) -> str:
+    """Rewrite URL authority to connect directly to `pinned_ip` without a second DNS lookup."""
+    parsed = urlparse(url)
+    addr = ipaddress.ip_address(pinned_ip.split("%", 1)[0])
+    ip_host = f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+    default_port = 443 if scheme == "https" else 80
+    netloc = ip_host if port == default_port and parsed.port is None else f"{ip_host}:{port}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
 def validate_download_url(
     url: str,
     *,
     allowed_hosts: set[str],
     allow_http: bool = False,
     dns_resolver: DnsResolver = socket.getaddrinfo,
-) -> str:
-    """Validate URL scheme, host allowlist, and resolved IP addresses against SSRF."""
+) -> ValidatedDestination:
+    """Validate URL scheme, host allowlist, and resolve DNS into a pinned public IP."""
     if not url or not isinstance(url, str):
         raise SSRFProtectionError("Download URL must be a non-empty string.")
-    parsed = urlparse(url.strip())
+    clean_url = url.strip()
+    parsed = urlparse(clean_url)
     scheme = parsed.scheme.lower()
     if scheme != "https" and not (allow_http and scheme == "http"):
         raise SSRFProtectionError(
@@ -69,7 +95,7 @@ def validate_download_url(
     if not hostname:
         raise SSRFProtectionError(f"Malformed download URL {url!r}: missing hostname.")
 
-    # Block raw IP literals unless explicitly valid public AND allowlisted (never private/metadata).
+    # Block raw IP literals if forbidden
     try:
         ipaddress.ip_address(hostname)
         if _is_forbidden_ip(hostname):
@@ -82,7 +108,8 @@ def validate_download_url(
             f"Host {hostname!r} is not in provider allowlist {sorted(allowed_hosts)}."
         )
 
-    port = parsed.port or (443 if scheme == "https" else 80)
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port or default_port
     try:
         infos = dns_resolver(hostname, port)
     except OSError as exc:
@@ -91,15 +118,28 @@ def validate_download_url(
     if not infos:
         raise SSRFProtectionError(f"DNS resolution returned no addresses for {hostname!r}.")
 
+    validated_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
-        resolved_ip = str(sockaddr[0])
+        resolved_ip = str(sockaddr[0]).split("%", 1)[0]
         if _is_forbidden_ip(resolved_ip):
             raise SSRFProtectionError(
                 f"Resolved destination {resolved_ip!r} for {hostname!r} is forbidden."
             )
+        validated_ips.append(ipaddress.ip_address(resolved_ip).compressed)
 
-    return url.strip()
+    pinned_ip = validated_ips[0]
+    host_header = hostname if parsed.port is None else f"{hostname}:{port}"
+    pinned_url = _build_pinned_url(clean_url, pinned_ip=pinned_ip, port=port, scheme=scheme)
+    return ValidatedDestination(
+        url=clean_url,
+        scheme=scheme,
+        hostname=hostname,
+        port=port,
+        pinned_ip=pinned_ip,
+        host_header=host_header,
+        pinned_url=pinned_url,
+    )
 
 
 @dataclass(frozen=True)
@@ -108,13 +148,14 @@ class DownloadedPayload:
 
     temp_path: Path
     final_url: str
+    pinned_ip: str
     mime_type: str
     size_bytes: int
     sha256: str
 
 
 class SafeHttpDownloader:
-    """Streams bounded HTTPS downloads with redirect SSRF checks and SHA-256 verification."""
+    """Streams bounded HTTPS downloads with DNS-pinned connections and wall-clock deadlines."""
 
     def __init__(
         self,
@@ -127,17 +168,17 @@ class SafeHttpDownloader:
         user_agent: str = "ADB-DatasetBuilder/0.1",
         dns_resolver: DnsResolver = socket.getaddrinfo,
         client_factory: Callable[..., httpx.Client] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._timeout = httpx.Timeout(
-            timeout=total_timeout,
-            connect=connect_timeout,
-            read=read_timeout,
-        )
+        self._connect_timeout = connect_timeout
+        self._read_timeout = read_timeout
+        self._total_timeout = total_timeout
         self._max_redirects = max_redirects
         self._max_bytes = max_bytes
         self._user_agent = user_agent
         self._dns_resolver = dns_resolver
         self._client_factory = client_factory
+        self._clock = clock
 
     def download_to_temp(
         self,
@@ -149,29 +190,49 @@ class SafeHttpDownloader:
         headers: dict[str, str] | None = None,
         allow_http: bool = False,
     ) -> DownloadedPayload:
-        """Validate URL and redirects, stream into temp file, and verify size/MIME/SHA-256."""
-        current_url = validate_download_url(
+        """Validate URL and redirects, pin DNS IP, stream into temp file, and verify."""
+        deadline = self._clock() + self._total_timeout
+        dest = validate_download_url(
             url,
             allowed_hosts=allowed_hosts,
             allow_http=allow_http,
             dns_resolver=self._dns_resolver,
         )
         req_headers = {"User-Agent": self._user_agent, **(headers or {})}
-        initial_host = (urlparse(current_url).hostname or "").lower()
+        initial_host = dest.hostname.lower()
 
+        timeout = httpx.Timeout(
+            timeout=self._total_timeout,
+            connect=self._connect_timeout,
+            read=self._read_timeout,
+        )
         client_ctx = (
-            self._client_factory(timeout=self._timeout, follow_redirects=False, verify=True)
+            self._client_factory(timeout=timeout, follow_redirects=False, verify=True)
             if self._client_factory is not None
-            else httpx.Client(timeout=self._timeout, follow_redirects=False, verify=True)
+            else httpx.Client(timeout=timeout, follow_redirects=False, verify=True)
         )
 
         fd, tmp_name = tempfile.mkstemp(prefix="adb_acq_", suffix=".part")
         tmp_path = Path(tmp_name)
         try:
-            with os_fdopen_wb(fd) as out_file, client_ctx as client:
+            with os.fdopen(fd, "wb") as out_file, client_ctx as client:
                 redirects = 0
                 while True:
-                    with client.stream("GET", current_url, headers=req_headers) as resp:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        raise DownloadIntegrityError(
+                            f"Download exceeded total wall-clock deadline ({self._total_timeout}s)."
+                        )
+
+                    hop_headers = {**req_headers, "Host": dest.host_header}
+                    extensions: dict[str, Any] = {"sni_hostname": dest.hostname}
+
+                    with client.stream(
+                        "GET",
+                        dest.pinned_url,
+                        headers=hop_headers,
+                        extensions=extensions,
+                    ) as resp:
                         if resp.status_code in {301, 302, 303, 307, 308}:
                             redirects += 1
                             if redirects > self._max_redirects:
@@ -181,22 +242,20 @@ class SafeHttpDownloader:
                             location = resp.headers.get("Location")
                             if not location:
                                 raise SSRFProtectionError("Redirect missing Location header.")
-                            next_url = urljoin(current_url, location)
-                            next_url = validate_download_url(
-                                next_url,
+                            next_raw_url = urljoin(dest.url, location)
+                            dest = validate_download_url(
+                                next_raw_url,
                                 allowed_hosts=allowed_hosts,
                                 allow_http=allow_http,
                                 dns_resolver=self._dns_resolver,
                             )
-                            next_host = (urlparse(next_url).hostname or "").lower()
-                            if next_host != initial_host:
+                            if dest.hostname.lower() != initial_host:
                                 req_headers.pop("Authorization", None)
-                            current_url = next_url
                             continue
 
                         if resp.status_code >= 400:
                             raise DownloadIntegrityError(
-                                f"Download failed with HTTP {resp.status_code} for {current_url!r}."
+                                f"Download failed with HTTP {resp.status_code} for {dest.url!r}."
                             )
 
                         raw_ct = resp.headers.get("Content-Type", "application/octet-stream")
@@ -205,7 +264,7 @@ class SafeHttpDownloader:
                             mime.startswith(p) for p in allowed_mime_prefixes
                         ):
                             raise DownloadIntegrityError(
-                                f"Unexpected Content-Type {mime!r} for {current_url!r}."
+                                f"Unexpected Content-Type {mime!r} for {dest.url!r}."
                             )
 
                         cl_header = resp.headers.get("Content-Length")
@@ -227,6 +286,11 @@ class SafeHttpDownloader:
                         hasher = hashlib.sha256()
                         total_bytes = 0
                         for chunk in resp.iter_bytes(chunk_size=65536):
+                            if self._clock() >= deadline:
+                                raise DownloadIntegrityError(
+                                    "Download exceeded total wall-clock deadline "
+                                    f"({self._total_timeout}s)."
+                                )
                             if not chunk:
                                 continue
                             total_bytes += len(chunk)
@@ -251,7 +315,8 @@ class SafeHttpDownloader:
 
                         return DownloadedPayload(
                             temp_path=tmp_path,
-                            final_url=current_url,
+                            final_url=dest.url,
+                            pinned_ip=dest.pinned_ip,
                             mime_type=mime,
                             size_bytes=total_bytes,
                             sha256=digest,
@@ -259,10 +324,3 @@ class SafeHttpDownloader:
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-
-
-def os_fdopen_wb(fd: int) -> Any:
-    """Open an OS file descriptor in binary write mode."""
-    import os
-
-    return os.fdopen(fd, "wb")

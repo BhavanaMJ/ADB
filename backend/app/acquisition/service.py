@@ -1,6 +1,7 @@
 """Orchestration service for search, preview, selected acquisition, import, and provenance."""
 
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -32,6 +33,29 @@ from app.database.models.acquisition import AcquiredSourceItem, AcquisitionRun
 from app.database.repositories.acquisition_repository import AcquisitionRepository
 from app.database.repositories.project_repository import ProjectRepository
 from app.storage import FileNotFoundStorageError, StorageService
+
+logger = logging.getLogger(__name__)
+
+
+def _rollback_created_files(
+    storage: StorageService, project_slug: str, created_paths: list[str]
+) -> list[str]:
+    """Delete only files created by the current failed operation; return failed cleanup paths."""
+    failures: list[str] = []
+    backend = getattr(storage, "_backend", None)
+    if backend is None:
+        return list(created_paths)
+    for rel in reversed(created_paths):
+        try:
+            backend.delete_file(project_slug, rel)
+        except FileNotFoundStorageError:
+            continue
+        except Exception as exc:
+            logger.error(
+                "Compensating cleanup failed for %s/%s: %s", project_slug, rel, exc
+            )
+            failures.append(rel)
+    return failures
 
 
 def _safe_extension_from_item(item: SourceItem, mime_type: str | None) -> str:
@@ -145,25 +169,45 @@ class AcquisitionService:
         *,
         project_id: uuid.UUID,
         provider_id: str,
-        selected_items: list[SourceItem] | None = None,
-        search_id: str | None = None,
-        selected_provider_item_ids: list[str] | None = None,
+        search_id: str,
+        selected_provider_item_ids: list[str],
         allowed_media_types: set[str] | None = None,
     ) -> AcquisitionRun:
-        """Acquire ONLY explicitly selected items with SSRF, size, dedup, and provenance checks."""
+        """Acquire ONLY server-persisted selected items from a verified search session."""
         _, slug = self._require_project(project_id)
         provider = self._registry.get(provider_id)
 
-        items_to_acquire: list[SourceItem] = list(selected_items or [])
-        if search_id and selected_provider_item_ids is not None:
-            session = self.get_search_session(project_id=project_id, search_id=search_id)
-            wanted = set(selected_provider_item_ids)
-            items_to_acquire.extend(
-                [item for item in session.items if item.provider_item_id in wanted]
+        if not selected_provider_item_ids:
+            raise AcquisitionLimitError("At least one item must be explicitly selected.")
+
+        seen_ids: set[str] = set()
+        for raw_pid in selected_provider_item_ids:
+            pid = raw_pid.strip()
+            if not pid:
+                raise AcquisitionError("Selected provider_item_id cannot be empty.")
+            if pid in seen_ids:
+                raise AcquisitionLimitError(
+                    f"Duplicate selected provider_item_id {pid!r} is not permitted."
+                )
+            seen_ids.add(pid)
+
+        session = self.get_search_session(project_id=project_id, search_id=search_id)
+        if session.provider.lower() != provider.provider_id.lower():
+            raise AcquisitionError(
+                f"Provider mismatch: search session {search_id!r} belongs to "
+                f"{session.provider!r}, not {provider.provider_id!r}."
             )
 
-        if not items_to_acquire:
-            raise AcquisitionLimitError("At least one item must be explicitly selected.")
+        by_id = {item.provider_item_id: item for item in session.items}
+        missing_ids = [
+            pid.strip() for pid in selected_provider_item_ids if pid.strip() not in by_id
+        ]
+        if missing_ids:
+            raise AcquisitionError(
+                f"Unknown selected provider_item_id(s) for search {search_id!r}: {missing_ids}."
+            )
+
+        items_to_acquire = [by_id[pid.strip()] for pid in selected_provider_item_ids]
         if len(items_to_acquire) > self._settings.acquisition_max_selected_items:
             raise AcquisitionLimitError(
                 f"Selected item count ({len(items_to_acquire)}) exceeds max limit "
@@ -188,6 +232,7 @@ class AcquisitionService:
 
         allowed_hosts = provider.allowed_download_hosts()
         run_dir = f"01_research/acquisitions/{run.id}"
+        run_created_paths: list[str] = []
         provenance_records: list[ProvenanceRecord] = []
         errors: list[str] = []
         total_bytes = 0
@@ -346,13 +391,10 @@ class AcquisitionService:
             finally:
                 dl.temp_path.unlink(missing_ok=True)
 
-            total_bytes += dl.size_bytes
             item_uuid = uuid.uuid4()
             ext = _safe_extension_from_item(item, dl.mime_type)
             asset_rel = f"{run_dir}/items/{item_uuid}{ext}"
             prov_rel = f"{run_dir}/items/{item_uuid}.provenance.json"
-            self._storage.save_file(slug, asset_rel, payload_bytes, overwrite=False)
-
             retrieved_at = datetime.now(timezone.utc)
             prov = ProvenanceRecord(
                 source_item_id=str(item_uuid),
@@ -382,12 +424,38 @@ class AcquisitionService:
                 release_ready=False,
                 origin="sourced",
             )
-            self._storage.save_file(
-                slug,
-                prov_rel,
-                json.dumps(prov.model_dump(mode="json"), indent=2, ensure_ascii=False),
-                overwrite=False,
-            )
+            item_created_paths: list[str] = []
+            try:
+                self._storage.save_file(slug, asset_rel, payload_bytes, overwrite=False)
+                item_created_paths.append(asset_rel)
+                self._storage.save_file(
+                    slug,
+                    prov_rel,
+                    json.dumps(prov.model_dump(mode="json"), indent=2, ensure_ascii=False),
+                    overwrite=False,
+                )
+                item_created_paths.append(prov_rel)
+            except Exception as exc:
+                _rollback_created_files(self._storage, slug, item_created_paths)
+                run.failed_count += 1
+                msg = f"Storage failure for {item.provider_item_id}: {exc}"
+                errors.append(msg)
+                self._repo.add_item(
+                    AcquiredSourceItem(
+                        project_id=project_id,
+                        acquisition_run_id=run.id,
+                        provider=provider.provider_id,
+                        provider_item_id=item.provider_item_id,
+                        title=item.title,
+                        acquisition_status=AcquisitionStatus.FAILED.value,
+                        license_evidence_status=item.license_evidence.license_evidence_status.value,
+                        error_message=str(exc),
+                    )
+                )
+                continue
+
+            run_created_paths.extend(item_created_paths)
+            total_bytes += dl.size_bytes
             provenance_records.append(prov)
             run.acquired_count += 1
             self._repo.add_item(
@@ -444,17 +512,32 @@ class AcquisitionService:
             release_ready=False,
         )
         manifest_rel = f"{run_dir}/provenance_manifest.json"
-        manifest_meta = self._storage.save_file(
-            slug,
-            manifest_rel,
-            json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            overwrite=False,
-        )
-        run.manifest_path = manifest_rel
-        run.manifest_sha256 = manifest_meta.sha256
-        self._db.commit()
-        self._db.refresh(run)
-        return run
+        try:
+            manifest_meta = self._storage.save_file(
+                slug,
+                manifest_rel,
+                json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False),
+                overwrite=False,
+            )
+            run_created_paths.append(manifest_rel)
+            run.manifest_path = manifest_rel
+            run.manifest_sha256 = manifest_meta.sha256
+            self._db.commit()
+            self._db.refresh(run)
+            return run
+        except Exception as exc:
+            self._db.rollback()
+            cleanup_failures = _rollback_created_files(
+                self._storage, slug, run_created_paths
+            )
+            if cleanup_failures:
+                raise AcquisitionError(
+                    f"Acquisition commit/manifest failed ({exc}) and cleanup failed for "
+                    f"paths {cleanup_failures}."
+                ) from exc
+            raise AcquisitionError(
+                f"Acquisition failed ({exc}); newly created files were rolled back."
+            ) from exc
 
     def import_local_dataset(
         self,
@@ -513,108 +596,129 @@ class AcquisitionService:
         prov_rel = f"{run_dir}/items/{item_uuid}.provenance.json"
         manifest_rel = f"{run_dir}/provenance_manifest.json"
 
-        self._storage.save_file(slug, raw_rel, raw_bytes, overwrite=False)
-        jsonl_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in parsed.records) + "\n"
-        self._storage.save_file(slug, records_rel, jsonl_lines, overwrite=False)
+        created_paths: list[str] = []
+        try:
+            self._storage.save_file(slug, raw_rel, raw_bytes, overwrite=False)
+            created_paths.append(raw_rel)
+            jsonl_lines = (
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in parsed.records) + "\n"
+            )
+            self._storage.save_file(slug, records_rel, jsonl_lines, overwrite=False)
+            created_paths.append(records_rel)
 
-        lic = classify_license_evidence(
-            reported_license_id=None,
-            reported_license_url=None,
-            attribution_text=None,
-        )
-        prov = ProvenanceRecord(
-            source_item_id=str(item_uuid),
-            provider="local_import",
-            provider_item_id=f"{parsed.filename}@{run.id}",
-            source_page_url=None,
-            original_media_url=None,
-            retrieved_at=started_at,
-            creator=None,
-            title=parsed.filename,
-            description=f"Local {parsed.file_format.upper()} import ({len(parsed.records)} rows).",
-            reported_license_id=None,
-            reported_license_url=None,
-            attribution_text=None,
-            source_metadata={
-                "original_filename": parsed.filename,
-                "file_format": parsed.file_format,
-                "columns": parsed.columns,
-                "row_count": len(parsed.records),
-                "malformed_row_count": parsed.malformed_row_count,
-                "records_path": records_rel,
-                "warnings": parsed.warnings,
-            },
-            media_type="dataset",
-            mime_type=f"application/{parsed.file_format}",
-            file_size_bytes=parsed.file_size_bytes,
-            sha256=parsed.sha256,
-            project_id=str(project_id),
-            acquisition_run_id=str(run.id),
-            relative_storage_path=raw_rel,
-            license_evidence_status=LicenseEvidenceStatus.UNKNOWN,
-            classification_summary=lic.classification_summary,
-            rights_review_required=True,
-            commercial_ready=False,
-            release_ready=False,
-            origin="sourced",
-        )
-        self._storage.save_file(
-            slug,
-            prov_rel,
-            json.dumps(prov.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            overwrite=False,
-        )
-
-        manifest = AcquisitionRunManifest(
-            acquisition_run_id=str(run.id),
-            project_id=str(project_id),
-            provider="local_import",
-            status=AcquisitionStatus.ACQUIRED.value,
-            selected_count=1,
-            acquired_count=1,
-            failed_count=0,
-            rejected_count=0,
-            started_at=started_at,
-            completed_at=started_at,
-            items=[prov],
-            errors=parsed.warnings,
-            commercial_ready=False,
-            release_ready=False,
-        )
-        manifest_meta = self._storage.save_file(
-            slug,
-            manifest_rel,
-            json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False),
-            overwrite=False,
-        )
-        run.manifest_path = manifest_rel
-        run.manifest_sha256 = manifest_meta.sha256
-
-        self._repo.add_item(
-            AcquiredSourceItem(
-                id=item_uuid,
-                project_id=project_id,
-                acquisition_run_id=run.id,
+            lic = classify_license_evidence(
+                reported_license_id=None,
+                reported_license_url=None,
+                attribution_text=None,
+            )
+            prov = ProvenanceRecord(
+                source_item_id=str(item_uuid),
                 provider="local_import",
-                provider_item_id=parsed.filename,
+                provider_item_id=f"{parsed.filename}@{run.id}",
+                source_page_url=None,
+                original_media_url=None,
+                retrieved_at=started_at,
+                creator=None,
                 title=parsed.filename,
+                description=(
+                    f"Local {parsed.file_format.upper()} import ({len(parsed.records)} rows)."
+                ),
+                reported_license_id=None,
+                reported_license_url=None,
+                attribution_text=None,
+                source_metadata={
+                    "original_filename": parsed.filename,
+                    "file_format": parsed.file_format,
+                    "columns": parsed.columns,
+                    "row_count": len(parsed.records),
+                    "malformed_row_count": parsed.malformed_row_count,
+                    "records_path": records_rel,
+                    "warnings": parsed.warnings,
+                },
                 media_type="dataset",
                 mime_type=f"application/{parsed.file_format}",
-                acquisition_status=AcquisitionStatus.ACQUIRED.value,
-                license_evidence_status=LicenseEvidenceStatus.UNKNOWN.value,
+                file_size_bytes=parsed.file_size_bytes,
+                sha256=parsed.sha256,
+                project_id=str(project_id),
+                acquisition_run_id=str(run.id),
+                relative_storage_path=raw_rel,
+                license_evidence_status=LicenseEvidenceStatus.UNKNOWN,
+                classification_summary=lic.classification_summary,
                 rights_review_required=True,
                 commercial_ready=False,
                 release_ready=False,
-                relative_storage_path=raw_rel,
-                provenance_path=prov_rel,
-                file_checksum=parsed.sha256,
-                file_size_bytes=parsed.file_size_bytes,
-                source_metadata=prov.source_metadata,
-                provenance_metadata=prov.model_dump(mode="json"),
+                origin="sourced",
             )
-        )
-        self._db.commit()
-        self._db.refresh(run)
+            self._storage.save_file(
+                slug,
+                prov_rel,
+                json.dumps(prov.model_dump(mode="json"), indent=2, ensure_ascii=False),
+                overwrite=False,
+            )
+            created_paths.append(prov_rel)
+
+            manifest = AcquisitionRunManifest(
+                acquisition_run_id=str(run.id),
+                project_id=str(project_id),
+                provider="local_import",
+                status=AcquisitionStatus.ACQUIRED.value,
+                selected_count=1,
+                acquired_count=1,
+                failed_count=0,
+                rejected_count=0,
+                started_at=started_at,
+                completed_at=started_at,
+                items=[prov],
+                errors=parsed.warnings,
+                commercial_ready=False,
+                release_ready=False,
+            )
+            manifest_meta = self._storage.save_file(
+                slug,
+                manifest_rel,
+                json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False),
+                overwrite=False,
+            )
+            created_paths.append(manifest_rel)
+            run.manifest_path = manifest_rel
+            run.manifest_sha256 = manifest_meta.sha256
+
+            self._repo.add_item(
+                AcquiredSourceItem(
+                    id=item_uuid,
+                    project_id=project_id,
+                    acquisition_run_id=run.id,
+                    provider="local_import",
+                    provider_item_id=parsed.filename,
+                    title=parsed.filename,
+                    media_type="dataset",
+                    mime_type=f"application/{parsed.file_format}",
+                    acquisition_status=AcquisitionStatus.ACQUIRED.value,
+                    license_evidence_status=LicenseEvidenceStatus.UNKNOWN.value,
+                    rights_review_required=True,
+                    commercial_ready=False,
+                    release_ready=False,
+                    relative_storage_path=raw_rel,
+                    provenance_path=prov_rel,
+                    file_checksum=parsed.sha256,
+                    file_size_bytes=parsed.file_size_bytes,
+                    source_metadata=prov.source_metadata,
+                    provenance_metadata=prov.model_dump(mode="json"),
+                )
+            )
+            self._db.commit()
+            self._db.refresh(run)
+        except Exception as exc:
+            self._db.rollback()
+            cleanup_failures = _rollback_created_files(self._storage, slug, created_paths)
+            if cleanup_failures:
+                raise LocalImportError(
+                    f"Local import failed ({exc}) and cleanup failed for paths "
+                    f"{cleanup_failures}."
+                ) from exc
+            raise LocalImportError(
+                f"Local import failed ({exc}); newly created files were rolled back."
+            ) from exc
 
         return LocalImportReport(
             acquisition_run_id=str(run.id),

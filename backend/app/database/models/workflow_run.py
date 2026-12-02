@@ -64,6 +64,9 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     warnings: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     errors: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     output_summary: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    acquired_source_item_ids: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
 
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)

@@ -14,6 +14,7 @@ from app.acquisition.exceptions import LocalImportError
 
 _ALLOWED_EXTENSIONS = frozenset({".csv", ".json", ".jsonl", ".parquet"})
 _BLOCKED_ARCHIVE_PREFIXES = (b"PK\x03\x04", b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ", b"Rar!")
+_MAX_WARNING_SAMPLES = 25
 
 
 def _sanitize_filename(raw_name: str) -> str:
@@ -141,18 +142,25 @@ class LocalDatasetImporter:
         for row_num, row in enumerate(reader, start=2):
             if None in row or any(k is None for k in row):
                 malformed += 1
-                warnings.append(f"CSV row {row_num} has mismatched column count.")
+                if len(warnings) < _MAX_WARNING_SAMPLES:
+                    warnings.append(f"CSV row {row_num} has mismatched column count.")
                 continue
             if len(row) != len(columns):
                 malformed += 1
-                warnings.append(f"CSV row {row_num} is incomplete.")
+                if len(warnings) < _MAX_WARNING_SAMPLES:
+                    warnings.append(f"CSV row {row_num} is incomplete.")
                 continue
+            if len(records) >= self._max_rows:
+                raise LocalImportError(f"CSV exceeds maximum row limit ({self._max_rows}).")
             cleaned = {str(k): v for k, v in row.items()}
             cleaned.setdefault("record_id", f"import-{uuid.uuid4().hex[:8]}-{len(records) + 1}")
             cleaned["origin"] = "sourced"
             records.append(cleaned)
-            if len(records) > self._max_rows:
-                raise LocalImportError(f"CSV exceeds maximum row limit ({self._max_rows}).")
+        if malformed > _MAX_WARNING_SAMPLES:
+            warnings.append(
+                "Additional malformed CSV rows omitted from sample list "
+                f"(total malformed={malformed})."
+            )
         return records, columns, malformed, warnings
 
     def _parse_json(
@@ -165,6 +173,11 @@ class LocalDatasetImporter:
             raise LocalImportError(f"Malformed JSON file: {exc}") from exc
         if not isinstance(parsed, list):
             raise LocalImportError("JSON dataset import must contain a top-level JSON array.")
+        if len(parsed) > self._max_rows:
+            raise LocalImportError(
+                f"JSON dataset row count ({len(parsed)}) exceeds maximum row limit "
+                f"({self._max_rows})."
+            )
 
         records: list[dict[str, Any]] = []
         cols: set[str] = set()
@@ -173,13 +186,20 @@ class LocalDatasetImporter:
         for idx, item in enumerate(parsed, start=1):
             if not isinstance(item, dict):
                 malformed += 1
-                warnings.append(f"JSON element {idx} is not an object.")
+                if len(warnings) < _MAX_WARNING_SAMPLES:
+                    warnings.append(f"JSON element {idx} is not an object.")
                 continue
+            if len(records) >= self._max_rows:
+                raise LocalImportError(f"JSON exceeds maximum row limit ({self._max_rows}).")
             rec = dict(item)
             cols.update(str(k) for k in rec)
             rec.setdefault("record_id", f"import-{uuid.uuid4().hex[:8]}-{len(records) + 1}")
             rec["origin"] = "sourced"
             records.append(rec)
+        if malformed > _MAX_WARNING_SAMPLES:
+            warnings.append(
+                f"Additional malformed JSON elements omitted (total malformed={malformed})."
+            )
         return records, sorted(cols), malformed, warnings
 
     def _parse_jsonl(
@@ -198,17 +218,27 @@ class LocalDatasetImporter:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 malformed += 1
-                warnings.append(f"JSONL line {line_no} is malformed JSON.")
+                if len(warnings) < _MAX_WARNING_SAMPLES:
+                    warnings.append(f"JSONL line {line_no} is malformed JSON.")
                 continue
             if not isinstance(obj, dict):
                 malformed += 1
-                warnings.append(f"JSONL line {line_no} is not a JSON object.")
+                if len(warnings) < _MAX_WARNING_SAMPLES:
+                    warnings.append(f"JSONL line {line_no} is not a JSON object.")
                 continue
+            if len(records) >= self._max_rows:
+                raise LocalImportError(
+                    f"JSONL exceeds maximum row limit ({self._max_rows})."
+                )
             rec = dict(obj)
             cols.update(str(k) for k in rec)
             rec.setdefault("record_id", f"import-{uuid.uuid4().hex[:8]}-{len(records) + 1}")
             rec["origin"] = "sourced"
             records.append(rec)
+        if malformed > _MAX_WARNING_SAMPLES:
+            warnings.append(
+                f"Additional malformed JSONL lines omitted (total malformed={malformed})."
+            )
         return records, sorted(cols), malformed, warnings
 
     def _parse_parquet(

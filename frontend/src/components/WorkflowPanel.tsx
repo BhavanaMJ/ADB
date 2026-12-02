@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import type {
+  AcquiredSourceItem,
   DatasetSpecification,
   WorkflowRun,
   WorkflowRunDetail,
@@ -10,7 +11,11 @@ interface WorkflowPanelProps {
   workflows: WorkflowRun[];
   activeDetail: WorkflowRunDetail | null;
   loading: boolean;
-  onStartWorkflow: (specificationId: string) => Promise<void>;
+  acquiredItems?: AcquiredSourceItem[];
+  onStartWorkflow: (
+    specificationId: string,
+    acquiredSourceItemIds?: string[]
+  ) => Promise<void>;
   onSelectWorkflow: (workflowRunId: string) => Promise<void>;
   onRefreshWorkflow: (workflowRunId: string) => Promise<void>;
   onCancelWorkflow: (workflowRunId: string) => Promise<void>;
@@ -25,6 +30,7 @@ export function WorkflowPanel({
   workflows,
   activeDetail,
   loading,
+  acquiredItems = [],
   onStartWorkflow,
   onSelectWorkflow,
   onRefreshWorkflow,
@@ -32,16 +38,26 @@ export function WorkflowPanel({
   onSupplyDecision,
 }: WorkflowPanelProps) {
   const [selectedSpecId, setSelectedSpecId] = useState<string>("");
+  const [selectedAcquiredIds, setSelectedAcquiredIds] = useState<string[]>([]);
   const [decisionNote, setDecisionNote] = useState("");
   const [busy, setBusy] = useState(false);
 
   const effectiveSpecId = selectedSpecId || specifications[0]?.id || "";
+  const selectableItems = acquiredItems.filter(
+    (item) => item.acquisition_status === "acquired"
+  );
+
+  function toggleAcquiredItem(id: string) {
+    setSelectedAcquiredIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
 
   async function handleStart() {
     if (!effectiveSpecId) return;
     setBusy(true);
     try {
-      await onStartWorkflow(effectiveSpecId);
+      await onStartWorkflow(effectiveSpecId, selectedAcquiredIds);
     } finally {
       setBusy(false);
     }
@@ -101,6 +117,31 @@ export function WorkflowPanel({
           </button>
         </div>
       </div>
+
+      {selectableItems.length > 0 && (
+        <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+          <div className="text-xs font-medium text-slate-300">
+            Optional Acquired Sources ({selectedAcquiredIds.length} selected)
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {selectableItems.map((item) => (
+              <label
+                key={item.id}
+                className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-200 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={selectedAcquiredIds.includes(item.id)}
+                  onChange={() => toggleAcquiredItem(item.id)}
+                />
+                <span>
+                  {item.title} ({item.provider})
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <p className="text-xs text-slate-400">Loading workflows...</p>

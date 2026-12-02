@@ -15,6 +15,7 @@ import { SpecificationPanel } from "./components/SpecificationPanel";
 import { StorageInfoPanel } from "./components/StorageInfoPanel";
 import { WorkflowPanel } from "./components/WorkflowPanel";
 import type {
+  AcquiredSourceItem,
   AgentDescriptor,
   ChatGPTReviewResult,
   DatasetArtifact,
@@ -69,6 +70,7 @@ export function App() {
     useState<WorkflowBenchmarkResponse | null>(null);
   const [workflowExports, setWorkflowExports] =
     useState<WorkflowExportsResponse | null>(null);
+  const [acquiredItems, setAcquiredItems] = useState<AcquiredSourceItem[]>([]);
 
   const loadWorkflowPhase3Data = useCallback(async (workflowRunId: string) => {
     setLoadingPhase3(true);
@@ -221,12 +223,25 @@ export function App() {
     }
   }
 
-  async function handleStartWorkflow(specificationId: string) {
+  const loadAcquiredItems = useCallback(async (projectId: string) => {
+    try {
+      const items = await apiClient.listAcquiredItems(projectId);
+      setAcquiredItems(Array.isArray(items) ? items : []);
+    } catch {
+      setAcquiredItems([]);
+    }
+  }, []);
+
+  async function handleStartWorkflow(
+    specificationId: string,
+    acquiredSourceItemIds: string[] = []
+  ) {
     if (!selectedProject) return;
     try {
       const created = await apiClient.startWorkflow(
         selectedProject.id,
-        specificationId
+        specificationId,
+        acquiredSourceItemIds
       );
       setWorkflows((prev) => [created, ...prev]);
       const detail = await apiClient.getWorkflowDetail(created.id);
@@ -361,12 +376,16 @@ export function App() {
                   onUpdateStatus={handleUpdateStatus}
                   onArchive={handleArchiveProject}
                 />
-                <AcquisitionPanel projectId={selectedProject.id} />
+                <AcquisitionPanel
+                  projectId={selectedProject.id}
+                  onHistoryUpdated={() => void loadAcquiredItems(selectedProject.id)}
+                />
                 <WorkflowPanel
                   specifications={specifications}
                   workflows={workflows}
                   activeDetail={activeWorkflowDetail}
                   loading={loadingWorkflows}
+                  acquiredItems={acquiredItems}
                   onStartWorkflow={handleStartWorkflow}
                   onSelectWorkflow={handleSelectWorkflow}
                   onRefreshWorkflow={handleRefreshWorkflow}

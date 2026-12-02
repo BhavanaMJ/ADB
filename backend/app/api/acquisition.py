@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.acquisition.exceptions import (
@@ -22,11 +22,11 @@ from app.acquisition.models import (
     LocalImportReport,
     ProvenanceRecord,
     ProviderDescriptor,
-    SourceItem,
     SourceSearchRequest,
     SourceSearchResult,
 )
 from app.acquisition.service import AcquisitionService
+from app.core.config import Settings, get_settings
 from app.database.models.acquisition import AcquiredSourceItem, AcquisitionRun
 from app.database.repositories.acquisition_repository import AcquisitionRepository
 from app.database.repositories.project_repository import ProjectRepository
@@ -37,12 +37,13 @@ router = APIRouter(tags=["acquisition"])
 
 
 class AcquireRunRequest(BaseModel):
-    """Request to acquire explicitly selected source items."""
+    """Request to acquire explicitly selected source items from a persisted search."""
+
+    model_config = ConfigDict(extra="forbid")
 
     provider: str = Field(min_length=1)
-    search_id: str | None = None
-    selected_provider_item_ids: list[str] = Field(default_factory=list)
-    selected_items: list[SourceItem] = Field(default_factory=list)
+    search_id: str = Field(min_length=1)
+    selected_provider_item_ids: list[str] = Field(min_length=1)
     allowed_media_types: list[str] | None = None
 
 
@@ -246,9 +247,8 @@ def create_acquisition_run(
         run = service.acquire_selected(
             project_id=project_id,
             provider_id=payload.provider,
-            selected_items=payload.selected_items or None,
             search_id=payload.search_id,
-            selected_provider_item_ids=payload.selected_provider_item_ids or None,
+            selected_provider_item_ids=payload.selected_provider_item_ids,
             allowed_media_types=(
                 set(payload.allowed_media_types) if payload.allowed_media_types else None
             ),
@@ -382,9 +382,17 @@ def import_local_dataset(
     payload: LocalImportRequest,
     db: Session = Depends(get_db),
     service: AcquisitionService = Depends(get_acquisition_service),
+    settings: Settings = Depends(get_settings),
 ) -> LocalImportReport:
     """Validate, import, and record provenance for a local tabular dataset."""
     _require_project_exists(db, project_id)
+    max_bytes = settings.acquisition_import_max_bytes
+    max_b64_len = ((max_bytes + 2) // 3) * 4 + 16
+    if len(payload.content_base64) > max_b64_len:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Encoded import payload exceeds maximum allowed size ({max_bytes} bytes).",
+        )
     try:
         raw_bytes = base64.b64decode(payload.content_base64, validate=True)
     except (binascii.Error, ValueError) as exc:
