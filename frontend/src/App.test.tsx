@@ -31,6 +31,9 @@ function mockFetch(routes: Record<string, unknown>, failProjects = false) {
         }),
       } as Response;
     }
+    if (url.endsWith("/my-role")) {
+      return { ok: true, json: async () => ({ role: "ADMIN" }) } as Response;
+    }
     if (url.endsWith("/api/v1/auth/users") || url.includes("/memberships") || url.includes("/intelligence/reports")) {
       return { ok: true, json: async () => [] } as Response;
     }

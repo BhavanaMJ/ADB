@@ -1,11 +1,36 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import App from "./App";
 import { IntelligencePanel } from "./components/IntelligencePanel";
 import { apiClient } from "./api/client";
-import type { DatasetIntelligenceReport, DatasetSpecification } from "./types/api";
+import type {
+  AuthUser,
+  DatasetIntelligenceReport,
+  DatasetSpecification,
+} from "./types/api";
 
 vi.mock("./api/client", () => ({
   apiClient: {
+    getMe: vi.fn(),
+    login: vi.fn(),
+    logout: vi.fn(),
+    changePassword: vi.fn(),
+    getSystemHealth: vi.fn(),
+    listProjects: vi.fn(),
+    listLLMProviders: vi.fn(),
+    listAgents: vi.fn(),
+    listSpecifications: vi.fn(),
+    getProjectStorage: vi.fn(),
+    listProjectWorkflows: vi.fn(),
+    listProjectArtifacts: vi.fn(),
+    getMyProjectRole: vi.fn(),
+    listAcquisitionProviders: vi.fn(),
+    listAcquisitionRuns: vi.fn(),
+    listAcquiredItems: vi.fn(),
+    listReviewCases: vi.fn(),
+    listReleases: vi.fn(),
+    listUsers: vi.fn(),
+    listProjectMemberships: vi.fn(),
     listIntelligenceReports: vi.fn(),
     runSpecDiagnostics: vi.fn(),
     analyzeDatasetIntelligence: vi.fn(),
@@ -180,5 +205,111 @@ describe("IntelligencePanel Phase 8 UI", () => {
     expect(screen.queryByRole("button", { name: "Regenerate Deficient" })).not.toBeInTheDocument();
     expect(screen.getByText(/Read-only view/)).toBeInTheDocument();
   });
+
+  it.each([
+    { role: "CONTRIBUTOR", expectModify: true },
+    { role: "REVIEWER", expectModify: false },
+    { role: "VIEWER", expectModify: false },
+    { role: null, expectModify: false },
+  ])(
+    "App passes permission-aware canModify=$expectModify for project role=$role",
+    async ({ role, expectModify }) => {
+      const regularUser: AuthUser = {
+        id: "u-1",
+        username: "member",
+        email: "member@example.com",
+        display_name: "Member",
+        system_role: "USER",
+        is_active: true,
+        must_reset_password: false,
+        created_at: "2026-12-02T00:00:00Z",
+      };
+      mockedClient.getMe.mockResolvedValue({
+        user: regularUser,
+        csrf_token: "csrf-1",
+        expires_at: "2026-12-03T00:00:00Z",
+      });
+      mockedClient.getSystemHealth.mockResolvedValue({
+        status: "ok",
+        service: "ADB",
+        version: "0.1.0",
+        environment: "test",
+        database_ok: true,
+        storage_ok: true,
+        timestamp: "2026-12-02T00:00:00Z",
+      });
+      mockedClient.listProjects.mockResolvedValue({
+        items: [
+          {
+            id: "proj-1",
+            name: "Proj1",
+            slug: "proj1",
+            description: "Desc",
+            category: "qa",
+            status: "DRAFT",
+            storage_path: "/tmp/proj1",
+            created_at: "2026-12-02T00:00:00Z",
+            updated_at: "2026-12-02T00:00:00Z",
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      });
+      mockedClient.listLLMProviders.mockResolvedValue({ providers: [] });
+      mockedClient.listAgents.mockResolvedValue([]);
+      mockedClient.listSpecifications.mockResolvedValue([sampleSpec]);
+      mockedClient.getProjectStorage.mockResolvedValue({
+        usage: {
+          project_slug: "proj1",
+          workspace_path: "/tmp/proj1",
+          file_count: 0,
+          total_bytes: 0,
+          exists: true,
+          directory_count: 0,
+        },
+        files: [],
+      });
+      mockedClient.listProjectWorkflows.mockResolvedValue([]);
+      mockedClient.listProjectArtifacts.mockResolvedValue([]);
+      mockedClient.listAcquisitionProviders.mockResolvedValue([]);
+      mockedClient.listAcquisitionRuns.mockResolvedValue([]);
+      mockedClient.listAcquiredItems.mockResolvedValue([]);
+      mockedClient.listReviewCases.mockResolvedValue([]);
+      mockedClient.listReleases.mockResolvedValue([]);
+      if (role === null) {
+        mockedClient.getMyProjectRole.mockRejectedValue(new Error("Forbidden"));
+      } else {
+        mockedClient.getMyProjectRole.mockResolvedValue({ role });
+      }
+
+      render(<App />);
+
+      expect(
+        await screen.findByText(/Dataset Intelligence & Optimization/)
+      ).toBeInTheDocument();
+
+      if (expectModify) {
+        await waitFor(() =>
+          expect(
+            screen.getByRole("button", { name: "Analyze Dataset" })
+          ).toBeInTheDocument()
+        );
+        expect(
+          screen.getByRole("button", { name: "Regenerate Deficient" })
+        ).toBeInTheDocument();
+      } else {
+        await waitFor(() =>
+          expect(screen.getByText(/Read-only view/)).toBeInTheDocument()
+        );
+        expect(
+          screen.queryByRole("button", { name: "Analyze Dataset" })
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole("button", { name: "Regenerate Deficient" })
+        ).not.toBeInTheDocument();
+      }
+    }
+  );
 });
 

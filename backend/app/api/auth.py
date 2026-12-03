@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import (
+    ALL_PROJECT_ROLES,
     OWNER_ROLES,
     get_current_user_allow_password_reset,
     require_admin,
@@ -163,9 +164,7 @@ def change_password(
     session: UserSession = request.state.auth_session
     svc = AuthService(db, settings)
     try:
-        updated_user = svc.change_password(
-            current_user, payload, current_session=session
-        )
+        updated_user = svc.change_password(current_user, payload, current_session=session)
     except AuthError as exc:
         raise _handle_auth_error(exc) from exc
     csrf_cookie = request.cookies.get(settings.auth_csrf_cookie_name)
@@ -244,6 +243,21 @@ def update_user_status(
 
 
 @router.get(
+    "/projects/{project_id}/my-role",
+    response_model=dict[str, str],
+    summary="Retrieve the current user's effective role on a project",
+)
+def get_my_project_role(
+    project_id: uuid.UUID,
+    actor: User = Depends(require_project_role(ALL_PROJECT_ROLES)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, str]:
+    role = AuthService(db, settings).get_effective_project_role(actor, project_id)
+    return {"role": role or ""}
+
+
+@router.get(
     "/projects/{project_id}/memberships",
     response_model=list[ProjectMembershipResponse],
     summary="List project-scoped memberships (ADMIN or PROJECT_OWNER)",
@@ -293,8 +307,6 @@ def remove_project_membership(
     settings: Settings = Depends(get_settings),
 ) -> None:
     try:
-        AuthService(db, settings).remove_project_membership(
-            project_id=project_id, user_id=user_id
-        )
+        AuthService(db, settings).remove_project_membership(project_id=project_id, user_id=user_id)
     except AuthError as exc:
         raise _handle_auth_error(exc) from exc

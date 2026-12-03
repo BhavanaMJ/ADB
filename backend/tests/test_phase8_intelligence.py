@@ -6,22 +6,29 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.agents.base import AgentExecutionContext
 from app.core.config import Settings, get_settings
 from app.database.base import Base
 from app.database.models.auth import ProjectRole, SystemRole
 from app.database.models.dataset_artifact import ArtifactType, DatasetArtifact
 from app.database.models.dataset_spec import DatasetSpecification
+from app.database.models.project import Project
 from app.database.models.workflow_run import WorkflowRun, WorkflowStatus
 from app.database.session import create_db_engine, get_db
 from app.intelligence import (
     DatasetIntelligenceService,
+    IntelligenceExecutionError,
     TargetedRegenerationRequest,
+    TargetedRegenerator,
 )
+from app.intelligence.service import _parse_records_bytes
 from app.llm import LLMProvider, LLMProviderName, LLMResponse, ModelRouter, get_model_router
 from app.main import create_app
+from app.registries import PromptRegistry, SchemaRegistry
 from app.storage import LocalStorage, StorageService, get_storage_service
 from tests.auth_helpers import authenticate_client_as_admin
 
@@ -663,3 +670,236 @@ def test_intelligence_rbac_and_cross_project_isolation(tmp_path: Path) -> None:
             ).status_code
             == 403
         )
+
+
+def test_regeneration_enforces_category_matching_and_fail_closed_schema(tmp_path: Path) -> None:
+    """Regeneration rejects mismatched/missing categories and fails closed without valid schema."""
+    import asyncio
+
+    repo_root = Path(__file__).resolve().parents[2]
+    settings = Settings(
+        adb_workspace_root=tmp_path / "cat",
+        projects_dir="projects",
+        prompts_dir=str(repo_root / "prompts"),
+        schemas_dir=str(repo_root / "schemas"),
+        dataset_templates_dir=str(repo_root / "dataset_templates"),
+        default_local_model="test-local-model",
+        paid_api_enabled=False,
+    )
+    stub = _StubFreeProvider(
+        payloads=[
+            {
+                "records": [
+                    {
+                        "record_id": "ok-1",
+                        "question": "How do I cancel my plan today?",
+                        "answer": "Go to settings and cancel.",
+                        "category": "cancellation",
+                        "origin": "synthetic",
+                    },
+                    {
+                        "record_id": "wrong-cat",
+                        "question": "Where is my monthly invoice?",
+                        "answer": "Check billing.",
+                        "category": "billing",
+                        "origin": "synthetic",
+                    },
+                    {
+                        "record_id": "missing-cat",
+                        "question": "Can I pause my account?",
+                        "answer": "Contact support.",
+                        "category": "",
+                        "origin": "synthetic",
+                    },
+                ]
+            }
+        ]
+    )
+    router = ModelRouter(settings=settings, providers={LLMProviderName.OLLAMA: stub})
+    _, sf, storage, _, _ = _build_intel_test_app(tmp_path / "cat", router_override=router)
+    ctx = AgentExecutionContext(
+        model_router=router,
+        prompt_registry=PromptRegistry(settings.resolved_prompts_dir),
+        schema_registry=SchemaRegistry(settings.resolved_schemas_dir),
+        storage_service=storage,
+    )
+
+    with sf() as db:
+        proj = Project(
+            name="CatProj",
+            slug="catproj",
+            category="qa",
+            storage_path=str(tmp_path / "catproj"),
+        )
+        db.add(proj)
+        db.commit()
+
+        spec_reg = DatasetSpecification(
+            project_id=proj.id,
+            version=1,
+            dataset_name="RegSpec",
+            dataset_type="qa",
+            description="Registered schema QA spec",
+            target_size=4,
+            schema_definition={"schema_id": "qa-pairs", "schema_version": "v1"},
+            taxonomy={"classes": ["billing", "cancellation"]},
+        )
+        spec_inline = DatasetSpecification(
+            project_id=proj.id,
+            version=2,
+            dataset_name="InlineSpec",
+            dataset_type="qa",
+            description="Inline schema QA spec",
+            target_size=4,
+            schema_definition={
+                "fields": [
+                    {"name": "record_id", "field_type": "string", "required": True},
+                    {"name": "question", "field_type": "string", "required": True},
+                    {"name": "answer", "field_type": "string", "required": True},
+                    {"name": "category", "field_type": "string", "required": True},
+                    {"name": "origin", "field_type": "string", "required": True},
+                ]
+            },
+            taxonomy={"classes": ["billing", "cancellation"]},
+        )
+        spec_no_schema = DatasetSpecification(
+            project_id=proj.id,
+            version=3,
+            dataset_name="NoSchemaSpec",
+            dataset_type="qa",
+            description="Missing schema spec",
+            target_size=4,
+            schema_definition={},
+        )
+        spec_bad_ref = DatasetSpecification(
+            project_id=proj.id,
+            version=4,
+            dataset_name="BadRefSpec",
+            dataset_type="qa",
+            description="Invalid schema_id spec",
+            target_size=4,
+            schema_definition={"schema_id": "nonexistent-schema", "schema_version": "v1"},
+        )
+        spec_no_cat_field = DatasetSpecification(
+            project_id=proj.id,
+            version=5,
+            dataset_name="NoCatFieldSpec",
+            dataset_type="qa",
+            description="Inline schema without category field",
+            target_size=4,
+            schema_definition={"fields": [{"name": "question", "field_type": "string"}]},
+        )
+        db.add_all([spec_reg, spec_inline, spec_no_schema, spec_bad_ref, spec_no_cat_field])
+        db.commit()
+
+        regen = TargetedRegenerator()
+        final_recs, out = asyncio.run(
+            regen.regenerate(
+                spec=spec_reg,
+                existing_records=[],
+                request=TargetedRegenerationRequest(
+                    specification_id=str(spec_reg.id),
+                    target_categories=["cancellation"],
+                    reason="Fill cancellation",
+                    records_per_category=3,
+                    max_attempts=1,
+                ),
+                context=ctx,
+            )
+        )
+        assert out.newly_accepted_count == 1
+        assert out.total_rejected_count == 2
+        assert len(final_recs) == 1
+        assert final_recs[0]["category"] == "cancellation"
+
+        stub._payloads = [
+            {
+                "records": [
+                    {
+                        "record_id": "in-1",
+                        "question": "How to cancel?",
+                        "answer": "Settings.",
+                        "category": "cancellation",
+                        "origin": "synthetic",
+                    }
+                ]
+            }
+        ]
+        _, out_inline = asyncio.run(
+            regen.regenerate(
+                spec=spec_inline,
+                existing_records=[],
+                request=TargetedRegenerationRequest(
+                    specification_id=str(spec_inline.id),
+                    target_categories=["cancellation"],
+                    reason="Inline test",
+                    records_per_category=1,
+                    max_attempts=1,
+                ),
+                context=ctx,
+            )
+        )
+        assert out_inline.newly_accepted_count == 1
+
+        for bad_spec in (spec_no_schema, spec_bad_ref, spec_no_cat_field):
+            recs_bad, out_bad = asyncio.run(
+                regen.regenerate(
+                    spec=bad_spec,
+                    existing_records=[{"question": "orig", "answer": "orig"}],
+                    request=TargetedRegenerationRequest(
+                        specification_id=str(bad_spec.id),
+                        target_categories=["cancellation"],
+                        reason="Should fail closed",
+                        max_attempts=1,
+                    ),
+                    context=ctx,
+                )
+            )
+            assert out_bad.status == "failed"
+            assert out_bad.newly_accepted_count == 0
+            assert out_bad.output_artifact_id is None
+            assert len(recs_bad) == 1
+
+
+def test_semantic_similarity_reporting_and_malformed_record_parsing(tmp_path: Path) -> None:
+    """Semantic similarity reports accurately; non-object inputs fail closed."""
+    _, sf, storage, client, settings = _build_intel_test_app(tmp_path / "sem")
+    with client:
+        authenticate_client_as_admin(client, sf)
+        proj = client.post("/api/v1/projects", json={"name": "SemProj", "category": "qa"}).json()
+        pid = uuid.UUID(proj["id"])
+        with sf() as db:
+            spec = DatasetSpecification(
+                project_id=pid,
+                version=1,
+                dataset_name="SemSpec",
+                dataset_type="qa",
+                description="Semantic similarity reporting test spec.",
+                target_size=5,
+                schema_definition={"schema_id": "qa-pairs", "schema_version": "v1"},
+            )
+            db.add(spec)
+            db.commit()
+            spec_id = str(spec.id)
+
+        for enabled_flag in (False, True):
+            r = client.post(
+                f"/api/v1/projects/{pid}/intelligence/analyze",
+                json={
+                    "specification_id": spec_id,
+                    "records": [{"question": "How are you?", "answer": "Fine."}],
+                    "semantic_similarity_enabled": enabled_flag,
+                },
+            )
+            assert r.status_code == 201
+            rep = r.json()
+            assert rep["text_summary"]["semantic_similarity_checked"] is False
+            assert rep["text_summary"]["semantic_near_duplicate_count"] is None
+            assert any("semantic similarity" in c.lower() for c in rep["checks_not_performed"])
+
+    with pytest.raises(IntelligenceExecutionError, match="JSON object"):
+        _parse_records_bytes(b'{"a": 1}\n123\n', "bad.jsonl")
+    with pytest.raises(IntelligenceExecutionError, match="JSON object"):
+        _parse_records_bytes(b'[{"a": 1}, "not-an-object"]', "bad.json")
+    assert _parse_records_bytes(b"a,b\n1,2\n", "ok.csv") == [{"a": "1", "b": "2"}]
+    assert _parse_records_bytes(b'{"a": 1}\n{"a": 2}\n', "ok.jsonl") == [{"a": 1}, {"a": 2}]

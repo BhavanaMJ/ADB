@@ -17,6 +17,31 @@ from app.validators.duplicate_detector import DuplicateDetector
 from app.validators.models import DeduplicationConfig
 from app.validators.schema_validator import SchemaValidator
 
+_CATEGORY_FIELD_CANDIDATES = (
+    "label",
+    "intent",
+    "category",
+    "class",
+    "topic",
+    "target",
+    "segment",
+)
+
+
+def _resolve_category_field(
+    spec: DatasetSpecification,
+    schema: DatasetSchemaDefinition,
+) -> str | None:
+    tax = spec.taxonomy or {}
+    for key in ("label_field", "category_field"):
+        val = tax.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for field in schema.fields:
+        if field.name in _CATEGORY_FIELD_CANDIDATES:
+            return field.name
+    return None
+
 
 def _build_inline_schema_definition(spec: DatasetSpecification) -> DatasetSchemaDefinition | None:
     schema_def = spec.schema_definition or {}
@@ -79,25 +104,89 @@ class TargetedRegenerator:
     ) -> tuple[list[dict[str, Any]], RegenerationOutcome]:
         """Regenerate deficient categories with bounded attempts and strict validation."""
         regen_id = str(uuid.uuid4())
-        target_cats = [c.strip() for c in request.target_categories if c.strip()]
-        if not target_cats:
-            target_cats = ["deficient_coverage"]
+        explicit_target_cats = [c.strip() for c in request.target_categories if c.strip()]
+        target_cats = explicit_target_cats or ["deficient_coverage"]
+        target_set = set(explicit_target_cats)
 
-        schema_id = str((spec.schema_definition or {}).get("schema_id") or "")
+        schema_id = str((spec.schema_definition or {}).get("schema_id") or "").strip()
         schema_version = str((spec.schema_definition or {}).get("schema_version") or "v1")
         inline_schema = _build_inline_schema_definition(spec)
 
         registered_schema: DatasetSchemaDefinition | None = None
-        if schema_id and context.schema_registry is not None:
-            try:
-                registered_schema = context.schema_registry.load_schema(
-                    schema_id, version=schema_version
-                )
-            except Exception:
-                registered_schema = None
-        active_schema = registered_schema or inline_schema
+        schema_error: str | None = None
+        if schema_id:
+            if context.schema_registry is None:
+                schema_error = "SchemaRegistry is required to resolve registered schema_id."
+            else:
+                try:
+                    registered_schema = context.schema_registry.load_schema(
+                        schema_id, version=schema_version
+                    )
+                except Exception as exc:
+                    schema_error = (
+                        f"Failed to resolve schema {schema_id!r} ({schema_version}): {exc}"
+                    )
 
+        active_schema: DatasetSchemaDefinition | None = (
+            registered_schema if schema_id else inline_schema
+        )
         preserved = [dict(r) for r in existing_records]
+
+        if schema_error is not None or active_schema is None:
+            err = schema_error or "No valid registered or inline schema found for validation."
+            return preserved, RegenerationOutcome(
+                regeneration_id=regen_id,
+                reason=request.reason,
+                target_categories=target_cats,
+                max_attempts=request.max_attempts,
+                attempts_executed=1,
+                existing_accepted_preserved=len(preserved),
+                newly_accepted_count=0,
+                total_rejected_count=0,
+                resulting_record_count=len(preserved),
+                status="failed",
+                attempts=[
+                    RegenerationAttemptRecord(
+                        attempt=1,
+                        target_categories=target_cats,
+                        generated_count=0,
+                        validated_accepted_count=0,
+                        rejected_count=0,
+                        status="failed",
+                        error=err,
+                    )
+                ],
+                executed_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        category_field = _resolve_category_field(spec, active_schema)
+        if explicit_target_cats and category_field is None:
+            err = "Cannot identify category/label field from specification or schema."
+            return preserved, RegenerationOutcome(
+                regeneration_id=regen_id,
+                reason=request.reason,
+                target_categories=target_cats,
+                max_attempts=request.max_attempts,
+                attempts_executed=1,
+                existing_accepted_preserved=len(preserved),
+                newly_accepted_count=0,
+                total_rejected_count=0,
+                resulting_record_count=len(preserved),
+                status="failed",
+                attempts=[
+                    RegenerationAttemptRecord(
+                        attempt=1,
+                        target_categories=target_cats,
+                        generated_count=0,
+                        validated_accepted_count=0,
+                        rejected_count=0,
+                        status="failed",
+                        error=err,
+                    )
+                ],
+                executed_at=datetime.now(timezone.utc).isoformat(),
+            )
+
         accepted_new: list[dict[str, Any]] = []
         attempts_log: list[RegenerationAttemptRecord] = []
         total_rejected = 0
@@ -109,17 +198,36 @@ class TargetedRegenerator:
             f"Generate {request.records_per_category} valid, non-duplicate records per category.",
         ]
 
+        resolved_schema: DatasetSchemaDefinition = active_schema
+        synth_context = context
+        if registered_schema is None and context.schema_registry is not None:
+            orig_registry = context.schema_registry
+
+            class _InlineSchemaRegistryProxy:
+                def load_schema(self, sid: str, version: str = "v1") -> DatasetSchemaDefinition:
+                    if sid == resolved_schema.schema_id:
+                        return resolved_schema
+                    return orig_registry.load_schema(sid, version=version)
+
+            synth_context = AgentExecutionContext(
+                model_router=context.model_router,
+                prompt_registry=context.prompt_registry,
+                schema_registry=_InlineSchemaRegistryProxy(),  # type: ignore[arg-type]
+                template_registry=context.template_registry,
+                storage_service=context.storage_service,
+            )
+
         for attempt_num in range(1, request.max_attempts + 1):
             synth_input = SynthesizerInput(
                 dataset_name=spec.dataset_name,
                 dataset_type=spec.dataset_type,
                 description=spec.description,
-                schema_id=schema_id or "qa_pair",
-                schema_version=schema_version,
+                schema_id=active_schema.schema_id,
+                schema_version=active_schema.version,
                 batch_size=batch_size,
                 revision_feedback=feedback,
             )
-            result = await self._synthesizer.run(synth_input, context)
+            result = await self._synthesizer.run(synth_input, synth_context)
             if result.status == AgentExecutionStatus.FAILED or result.output is None:
                 err_msg = "; ".join(result.errors) or "Synthesizer failed."
                 attempts_log.append(
@@ -150,26 +258,21 @@ class TargetedRegenerator:
                 )
                 continue
 
-            # Never accept regenerated records without validation + deduplication
+            # Fail-closed schema validation + target-category enforcement + deduplication
             valid_candidates: list[dict[str, Any]] = []
             rejected_this_attempt = 0
-            if active_schema is not None:
-                _val_findings, invalid_indices = SchemaValidator().validate(
-                    active_schema, candidates
-                )
-                for idx, rec in enumerate(candidates):
-                    if idx in invalid_indices:
+            _val_findings, invalid_indices = SchemaValidator().validate(active_schema, candidates)
+            for idx, rec in enumerate(candidates):
+                if idx in invalid_indices:
+                    rejected_this_attempt += 1
+                    continue
+                if explicit_target_cats and category_field is not None:
+                    raw_cat = rec.get(category_field)
+                    cat_val = str(raw_cat).strip() if raw_cat is not None else ""
+                    if not cat_val or cat_val not in target_set:
                         rejected_this_attempt += 1
-                    else:
-                        valid_candidates.append(rec)
-            else:
-                for rec in candidates:
-                    if isinstance(rec, dict) and any(
-                        isinstance(v, str) and v.strip() for v in rec.values()
-                    ):
-                        valid_candidates.append(rec)
-                    else:
-                        rejected_this_attempt += 1
+                        continue
+                valid_candidates.append(rec)
 
             # Deduplicate against existing preserved + already accepted_new
             combined_before = preserved + accepted_new

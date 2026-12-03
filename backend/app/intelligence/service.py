@@ -41,24 +41,46 @@ from app.storage import StorageService, workflow_artifact_prefix
 
 def _parse_records_bytes(raw: bytes, filename: str) -> list[dict[str, Any]]:
     lower = filename.lower()
-    text = raw.decode("utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IntelligenceExecutionError(f"Dataset file {filename!r} is not valid UTF-8.") from exc
     if lower.endswith(".jsonl") or lower.endswith(".ndjson"):
         rows: list[dict[str, Any]] = []
-        for line in text.splitlines():
+        for idx, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
-            obj = json.loads(stripped)
-            if isinstance(obj, dict):
-                rows.append(obj)
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise IntelligenceExecutionError(
+                    f"Malformed JSON on line {idx} of {filename!r}."
+                ) from exc
+            if not isinstance(obj, dict):
+                raise IntelligenceExecutionError(
+                    f"Record on line {idx} of {filename!r} must be a JSON object."
+                )
+            rows.append(obj)
         return rows
     if lower.endswith(".json"):
-        parsed = json.loads(text)
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise IntelligenceExecutionError(f"Malformed JSON in {filename!r}.") from exc
+        items: list[Any] | None = None
         if isinstance(parsed, list):
-            return [r for r in parsed if isinstance(r, dict)]
-        if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
-            return [r for r in parsed["records"] if isinstance(r, dict)]
-        raise IntelligenceExecutionError("JSON artifact must contain a list of record objects.")
+            items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+            items = parsed["records"]
+        if items is None:
+            raise IntelligenceExecutionError("JSON artifact must contain a list of record objects.")
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise IntelligenceExecutionError(
+                    f"Entry at index {idx} of {filename!r} must be a JSON object."
+                )
+        return list(items)
     if lower.endswith(".csv"):
         reader = csv.DictReader(io.StringIO(text))
         return [dict(row) for row in reader]
@@ -233,9 +255,10 @@ class DatasetIntelligenceService:
                     "LLM/embedding semantic similarity "
                     "(disabled; deterministic token Jaccard used)."
                 )
-            elif self._model_router is None:
+            else:
                 checks_not_performed.append(
-                    "LLM/embedding semantic similarity (ModelRouter unavailable)."
+                    "LLM/embedding semantic similarity "
+                    "(requested, but not executed: deterministic token Jaccard used)."
                 )
         else:
             tabular_summary, tab_findings, duplicate_summary = self._tabular_analyzer.analyze(

@@ -55,6 +55,7 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(true);
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [projectRole, setProjectRole] = useState<string | null>(null);
 
   const [specifications, setSpecifications] = useState<DatasetSpecification[]>(
     []
@@ -109,18 +110,21 @@ export function App() {
       setLoadingSpecs(true);
       setLoadingStorage(true);
       setLoadingWorkflows(true);
+      setProjectRole(null);
       try {
-        const [specsData, storageData, workflowsData, artifactsData] =
+        const [specsData, storageData, workflowsData, artifactsData, roleData] =
           await Promise.all([
             apiClient.listSpecifications(projectId),
             apiClient.getProjectStorage(projectId),
             apiClient.listProjectWorkflows(projectId),
             apiClient.listProjectArtifacts(projectId).catch(() => []),
+            apiClient.getMyProjectRole(projectId).catch(() => null),
           ]);
         setSpecifications(specsData);
         setStorage(storageData);
         setWorkflows(workflowsData);
         setArtifacts(Array.isArray(artifactsData) ? artifactsData : []);
+        setProjectRole(roleData?.role || null);
         if (workflowsData.length > 0) {
           const detail = await apiClient.getWorkflowDetail(workflowsData[0].id);
           setActiveWorkflowDetail(detail);
@@ -397,6 +401,11 @@ export function App() {
     );
   }
 
+  const canModifyIntelligence =
+    authUser.system_role === "ADMIN" ||
+    projectRole === "PROJECT_OWNER" ||
+    projectRole === "CONTRIBUTOR";
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/60">
@@ -521,6 +530,7 @@ export function App() {
                   projectId={selectedProject.id}
                   specifications={specifications}
                   activeWorkflowId={activeWorkflowDetail?.id ?? null}
+                  canModify={canModifyIntelligence}
                 />
                 <ArtifactExplorerPanel
                   artifacts={artifacts}

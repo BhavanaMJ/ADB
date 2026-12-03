@@ -554,6 +554,12 @@ export const apiClient = {
     });
   },
 
+  getMyProjectRole(projectId: string): Promise<{ role: string }> {
+    return request<{ role: string }>(
+      `/api/v1/projects/${projectId}/my-role`
+    );
+  },
+
   listProjectMemberships(projectId: string): Promise<ProjectMembership[]> {
     return request<ProjectMembership[]>(
       `/api/v1/projects/${projectId}/memberships`
