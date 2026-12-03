@@ -22,9 +22,17 @@ from app.intelligence.models import (
     TargetedRegenerationRequest,
     TextIntelligenceSummary,
 )
-from app.intelligence.regeneration import TargetedRegenerator
+from app.intelligence.regeneration import (
+    TargetedRegenerator,
+    build_inline_schema_definition,
+    resolve_category_field,
+)
 from app.intelligence.service import DatasetIntelligenceService
-from app.intelligence.spec_analyzer import SpecIntelligenceAnalyzer, resolve_modality
+from app.intelligence.spec_analyzer import (
+    SpecIntelligenceAnalyzer,
+    extract_expected_categories,
+    resolve_modality,
+)
 from app.intelligence.tabular_analyzer import TabularIntelligenceAnalyzer
 from app.intelligence.text_analyzer import TextIntelligenceAnalyzer
 
@@ -52,6 +60,9 @@ __all__ = [
     "TextIntelligenceAnalyzer",
     "TextIntelligenceSummary",
     "UnsupportedModalityError",
+    "build_inline_schema_definition",
+    "extract_expected_categories",
+    "resolve_category_field",
     "resolve_modality",
 ]
 

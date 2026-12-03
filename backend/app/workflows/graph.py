@@ -1,6 +1,5 @@
 """LangGraph multi-agent workflow orchestration for ADB."""
 
-import hashlib
 import json
 import uuid
 from collections.abc import Callable
@@ -31,17 +30,18 @@ from app.core.config import get_settings
 from app.database.models.dataset_spec import DatasetSpecification
 from app.exporting import ExportFormat
 from app.intelligence import (
-    CoverageAnalyzer,
     DatasetIntelligenceReport,
-    IntelligenceFinding,
-    SpecIntelligenceAnalyzer,
-    TabularIntelligenceAnalyzer,
+    DatasetIntelligenceService,
+    RegenerationAttemptRecord,
+    RegenerationOutcome,
     TargetedRegenerationRequest,
     TargetedRegenerator,
-    TextIntelligenceAnalyzer,
     UnsupportedModalityError,
-    resolve_modality,
+    build_inline_schema_definition,
+    extract_expected_categories,
+    resolve_category_field,
 )
+from app.registries import DatasetSchemaDefinition, SchemaRegistry
 from app.storage import workflow_artifact_prefix
 from app.validators import DeduplicationConfig
 from app.workflows.state import WorkflowGraphState
@@ -109,6 +109,48 @@ def _spec_from_state(state: WorkflowGraphState) -> DatasetSpecification:
         quality_requirements=dict(state.get("spec_quality_requirements") or {}),
         acceptance_criteria=dict(state.get("spec_acceptance_criteria") or {}),
     )
+
+
+def _resolve_active_schema(
+    spec: DatasetSpecification,
+    schema_registry: SchemaRegistry | None,
+) -> DatasetSchemaDefinition | None:
+    schema_id = str((spec.schema_definition or {}).get("schema_id") or "").strip()
+    schema_version = str((spec.schema_definition or {}).get("schema_version") or "v1")
+    if schema_id:
+        if schema_registry is None:
+            return None
+        try:
+            return schema_registry.load_schema(schema_id, version=schema_version)
+        except Exception:
+            return None
+    return build_inline_schema_definition(spec)
+
+
+def _resolve_actionable_target_categories(
+    spec: DatasetSpecification,
+    report: DatasetIntelligenceReport,
+    schema_registry: SchemaRegistry | None,
+) -> list[str]:
+    """Return only explicit taxonomy categories backed by a resolvable schema category field."""
+    expected_set = set(extract_expected_categories(spec))
+    if not expected_set:
+        return []
+    candidates = list(
+        dict.fromkeys(
+            list(report.coverage_analysis.missing_categories)
+            + list(report.coverage_analysis.underrepresented_categories)
+        )
+    )
+    filtered = [c for c in candidates if c in expected_set]
+    if not filtered:
+        return []
+    active_schema = _resolve_active_schema(spec, schema_registry)
+    if active_schema is None:
+        return []
+    if resolve_category_field(spec, active_schema) is None:
+        return []
+    return filtered
 
 
 def build_dataset_workflow_graph(
@@ -236,19 +278,16 @@ def build_dataset_workflow_graph(
             return {"status": "cancelled", "current_stage": "spec_diagnostics"}
 
         spec = _spec_from_state(state)
-        schema_def = None
-        if context.schema_registry is not None and state.get("schema_id"):
-            try:
-                schema_def = context.schema_registry.load_schema(
-                    str(state["schema_id"]), version=str(state.get("schema_version") or "v1")
-                )
-            except Exception:
-                schema_def = None
+        schema_def = _resolve_active_schema(spec, context.schema_registry)
+        intel_service = DatasetIntelligenceService(
+            settings=get_settings(),
+            storage=context.storage_service,
+        )
 
         warnings = list(state.get("warnings") or [])
         errors = list(state.get("errors") or [])
         try:
-            diag = SpecIntelligenceAnalyzer().analyze(spec, schema=schema_def)
+            diag = intel_service.run_spec_diagnostics_for_spec(spec=spec, schema=schema_def)
         except UnsupportedModalityError:
             return {
                 "status": "running",
@@ -550,13 +589,31 @@ def build_dataset_workflow_graph(
             return {"status": "cancelled", "current_stage": "intelligence_analysis"}
 
         spec = _spec_from_state(state)
+        schema_def = _resolve_active_schema(spec, context.schema_registry)
         warnings = list(state.get("warnings") or [])
         errors = list(state.get("errors") or [])
         records = list(state.get("curated_records") or [])
         history = list(state.get("intelligence_reports_history") or [])
+        report_version = len(history) + 1
 
+        intel_service = DatasetIntelligenceService(
+            settings=get_settings(),
+            storage=context.storage_service,
+        )
         try:
-            modality = resolve_modality(spec.dataset_type, spec.schema_definition)
+            report = intel_service.analyze_in_memory(
+                spec=spec,
+                records=records,
+                project_slug=state.get("project_slug"),
+                workflow_run_id=state.get("workflow_run_id"),
+                schema=schema_def,
+                report_version=report_version,
+                near_duplicate_enabled=True,
+                near_duplicate_threshold=0.80,
+                semantic_similarity_enabled=False,
+                include_spec_diagnostics=False,
+                persist=context.storage_service is not None,
+            )
         except UnsupportedModalityError:
             return {
                 "status": "running",
@@ -573,111 +630,30 @@ def build_dataset_workflow_graph(
                 ),
             }
 
-        findings: list[IntelligenceFinding] = []
-        checks_not_performed: list[str] = []
-        text_summary = None
-        tabular_summary = None
-        edge_cases: dict[str, int] | None = None
-
-        if modality == "text":
-            text_summary, text_findings, duplicate_summary = TextIntelligenceAnalyzer().analyze(
-                records, spec=spec, near_duplicate_enabled=True, near_duplicate_threshold=0.80
-            )
-            findings.extend(text_findings)
-            edge_cases = text_summary.edge_case_counts
-            checks_not_performed.append(
-                "LLM/embedding semantic similarity (disabled; deterministic token Jaccard used)."
-            )
-        else:
-            tabular_summary, tab_findings, duplicate_summary = (
-                TabularIntelligenceAnalyzer().analyze(records, spec=spec)
-            )
-            findings.extend(tab_findings)
-            checks_not_performed.append(
-                "Text linguistic diversity & boilerplate checks "
-                "(not applicable to tabular modality)."
-            )
-
-        coverage_analysis, cov_findings = CoverageAnalyzer().analyze(
-            records, spec=spec, modality=modality, edge_case_counts=edge_cases
-        )
-        findings.extend(cov_findings)
-
-        report_version = len(history) + 1
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                {"specification_id": str(spec.id), "modality": modality, "records": records},
-                sort_keys=True,
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest()
-        by_sev = {
-            "error": sum(1 for f in findings if f.severity == "error"),
-            "warning": sum(1 for f in findings if f.severity == "warning"),
-            "info": sum(1 for f in findings if f.severity == "info"),
-        }
-        report = DatasetIntelligenceReport(
-            report_id=str(uuid.uuid4()),
-            report_version=report_version,
-            project_id=str(spec.project_id),
-            specification_id=str(spec.id),
-            workflow_run_id=state.get("workflow_run_id"),
-            modality=modality,
-            dataset_name=spec.dataset_name,
-            dataset_type=spec.dataset_type,
-            record_count=len(records),
-            schema_summary=dict(spec.schema_definition or {}),
-            findings=findings,
-            findings_by_severity=by_sev,
-            duplicate_summary=duplicate_summary,
-            coverage_analysis=coverage_analysis,
-            text_summary=text_summary,
-            tabular_summary=tabular_summary,
-            regeneration_outcomes=[],
-            recommendations=list(
-                dict.fromkeys(f.recommended_action for f in findings if f.recommended_action)
-            ),
-            limitations=["Phase 8/9 intelligence covers text and tabular datasets only."],
-            checks_not_performed=checks_not_performed,
-            deterministic_fingerprint=fingerprint,
-            generated_at=datetime.now(timezone.utc).isoformat(),
-        )
         report_dict = report.model_dump()
-
-        if context.storage_service is not None and state.get("project_slug"):
-            prefix = workflow_artifact_prefix(state.get("workflow_run_id"))
-            context.storage_service.save_file(
-                state["project_slug"],
-                f"{prefix}04_intelligence/intelligence_report_v{report_version}.json",
-                report.model_dump_json(indent=2),
-                overwrite=True,
-            )
-
-        deficient_cats = list(
-            dict.fromkeys(
-                coverage_analysis.missing_categories
-                + coverage_analysis.underrepresented_categories
-            )
+        coverage_analysis = report.coverage_analysis
+        actionable_targets = _resolve_actionable_target_categories(
+            spec, report, context.schema_registry
         )
         remaining_deficiencies = (
             [f"missing:{c}" for c in coverage_analysis.missing_categories]
             + [f"underrepresented:{c}" for c in coverage_analysis.underrepresented_categories]
-            + [f.finding_id for f in findings if f.severity == "error"]
+            + [f.finding_id for f in report.findings if f.severity == "error"]
         )
         history.append(
             {
                 "report_id": report.report_id,
                 "report_version": report_version,
-                "deterministic_fingerprint": fingerprint,
-                "findings_by_severity": by_sev,
-                "deficient_categories": deficient_cats,
+                "deterministic_fingerprint": report.deterministic_fingerprint,
+                "findings_by_severity": report.findings_by_severity,
+                "deficient_categories": actionable_targets,
             }
         )
 
         enable_regen = bool(state.get("enable_targeted_regeneration", False))
         attempts = int(state.get("regeneration_attempts") or 0)
         max_attempts = int(state.get("max_regeneration_attempts") or 2)
-        eligible = enable_regen and bool(remaining_deficiencies) and attempts < max_attempts
+        eligible = enable_regen and bool(actionable_targets) and attempts < max_attempts
 
         if eligible:
             return {
@@ -703,6 +679,12 @@ def build_dataset_workflow_graph(
             intel_status = "passed_with_warnings"
             warnings.append(
                 "Intelligence analysis found deficiencies; targeted regeneration is disabled."
+            )
+        elif not actionable_targets:
+            intel_status = "passed_with_warnings"
+            warnings.append(
+                "Intelligence findings have no actionable taxonomy category targets; "
+                "skipping targeted regeneration."
             )
         else:
             intel_status = "unresolved_after_limit"
@@ -748,18 +730,237 @@ def build_dataset_workflow_graph(
                 ),
             }
 
-        spec = _spec_from_state(state)
-        report = state.get("intelligence_report") or {}
-        cov = report.get("coverage_analysis") or {}
-        target_cats = list(
-            dict.fromkeys(
-                list(cov.get("missing_categories") or [])
-                + list(cov.get("underrepresented_categories") or [])
-            )
-        )
-        existing_records = list(state.get("curated_records") or [])
         prev_attempts = int(state.get("regeneration_attempts") or 0)
+        max_attempts = int(state.get("max_regeneration_attempts") or 2)
+        if prev_attempts >= max_attempts:
+            warnings.append(
+                "Targeted regeneration attempt limit reached; skipping further attempts."
+            )
+            return {
+                "status": "running",
+                "current_stage": "targeted_regeneration",
+                "intelligence_status": "unresolved_after_limit",
+                "warnings": warnings,
+                "errors": errors,
+                "transitions": _record_transition(
+                    state,
+                    "targeted_regeneration",
+                    AgentName.REVIEWER.value,
+                    "regeneration_limit_reached",
+                ),
+            }
+
+        spec = _spec_from_state(state)
+        raw_report = state.get("intelligence_report")
+        if not isinstance(raw_report, dict):
+            return {
+                "status": "running",
+                "current_stage": "targeted_regeneration",
+                "intelligence_status": "skipped_no_report",
+                "warnings": warnings,
+                "errors": errors,
+                "transitions": _record_transition(
+                    state,
+                    "targeted_regeneration",
+                    AgentName.REVIEWER.value,
+                    "regeneration_no_report",
+                ),
+            }
+        report_obj = DatasetIntelligenceReport.model_validate(raw_report)
+        target_cats = _resolve_actionable_target_categories(
+            spec, report_obj, context.schema_registry
+        )
+        if not target_cats:
+            warnings.append(
+                "No actionable taxonomy target categories resolved; skipping targeted regeneration."
+            )
+            return {
+                "status": "running",
+                "current_stage": "targeted_regeneration",
+                "intelligence_status": "passed_with_warnings",
+                "warnings": warnings,
+                "errors": errors,
+                "transitions": _record_transition(
+                    state,
+                    "targeted_regeneration",
+                    AgentName.REVIEWER.value,
+                    "regeneration_no_actionable_targets",
+                ),
+            }
+
+        existing_records = list(state.get("curated_records") or [])
         outcomes = list(state.get("regeneration_outcomes") or [])
+        attempt_number = prev_attempts + 1
+        wf_id = str(state.get("workflow_run_id") or "standalone")
+        idempotency_key = f"{wf_id}:regen:attempt:{attempt_number}"
+        prefix = workflow_artifact_prefix(state.get("workflow_run_id"))
+        reservation_rel_path = (
+            f"{prefix}04_intelligence/regeneration_attempts/attempt_{attempt_number}.json"
+        )
+        slug = state.get("project_slug")
+        storage = context.storage_service
+
+        def _read_reservation() -> dict[str, Any] | None:
+            if storage is None or not slug:
+                return None
+            try:
+                raw_bytes = storage.read_file(slug, reservation_rel_path)
+                data = json.loads(raw_bytes.decode("utf-8"))
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+
+        def _write_reservation(payload: dict[str, Any]) -> None:
+            if storage is None or not slug:
+                return
+            storage.save_file(
+                slug,
+                reservation_rel_path,
+                json.dumps(payload, indent=2),
+                overwrite=True,
+            )
+
+        existing_res = _read_reservation()
+        if existing_res is not None and existing_res.get("idempotency_key") == idempotency_key:
+            res_status = existing_res.get("status")
+            if res_status == "completed" and isinstance(existing_res.get("outcome"), dict):
+                saved_outcome = RegenerationOutcome.model_validate(existing_res["outcome"])
+                if not any(
+                    o.get("regeneration_id") == saved_outcome.regeneration_id for o in outcomes
+                ):
+                    outcomes.append(saved_outcome.model_dump())
+                rec_path = existing_res.get("resulting_records_path")
+                if (
+                    saved_outcome.newly_accepted_count > 0
+                    and isinstance(rec_path, str)
+                    and storage is not None
+                    and slug
+                ):
+                    try:
+                        raw_jsonl = storage.read_file(slug, rec_path).decode("utf-8")
+                    except Exception:
+                        raw_jsonl = ""
+                    if raw_jsonl:
+                        restored_records = [
+                            json.loads(line) for line in raw_jsonl.splitlines() if line.strip()
+                        ]
+                        return {
+                            "status": "running",
+                            "current_stage": "targeted_regeneration",
+                            "candidate_records": restored_records,
+                            "curated_records": restored_records,
+                            "regeneration_attempts": attempt_number,
+                            "regeneration_outcomes": outcomes,
+                            "intelligence_status": "regenerated",
+                            "warnings": warnings,
+                            "errors": errors,
+                            "transitions": _record_transition(
+                                state,
+                                "targeted_regeneration",
+                                AgentName.CURATOR.value,
+                                "regeneration_reconciled_completed",
+                            ),
+                        }
+                return {
+                    "status": "running",
+                    "current_stage": "targeted_regeneration",
+                    "regeneration_attempts": attempt_number,
+                    "regeneration_outcomes": outcomes,
+                    "intelligence_status": "regeneration_failed",
+                    "warnings": warnings,
+                    "errors": errors,
+                    "transitions": _record_transition(
+                        state,
+                        "targeted_regeneration",
+                        AgentName.REVIEWER.value,
+                        "regeneration_reconciled_no_new_records",
+                    ),
+                }
+
+            # Interrupted ('pending' or 'running') or prior 'failed' reservation:
+            # Fail closed without re-invoking the synthesizer.
+            now_iso = datetime.now(timezone.utc).isoformat()
+            err_msg = (
+                "Interrupted regeneration attempt detected during recovery; failing closed "
+                "without re-invoking synthesizer because provider idempotency is not guaranteed."
+            )
+            reconciled_outcome = (
+                RegenerationOutcome.model_validate(existing_res["outcome"])
+                if isinstance(existing_res.get("outcome"), dict)
+                else RegenerationOutcome(
+                    regeneration_id=idempotency_key,
+                    reason="Interrupted regeneration recovery reconciliation",
+                    target_categories=target_cats,
+                    max_attempts=1,
+                    attempts_executed=1,
+                    existing_accepted_preserved=len(existing_records),
+                    newly_accepted_count=0,
+                    total_rejected_count=0,
+                    resulting_record_count=len(existing_records),
+                    status="failed",
+                    attempts=[
+                        RegenerationAttemptRecord(
+                            attempt=1,
+                            target_categories=target_cats,
+                            generated_count=0,
+                            validated_accepted_count=0,
+                            rejected_count=0,
+                            status="failed",
+                            error=err_msg,
+                        )
+                    ],
+                    executed_at=now_iso,
+                )
+            )
+            if res_status in ("pending", "running"):
+                _write_reservation(
+                    {
+                        **existing_res,
+                        "status": "failed",
+                        "updated_at": now_iso,
+                        "error": err_msg,
+                        "outcome": reconciled_outcome.model_dump(),
+                    }
+                )
+            if not any(
+                o.get("regeneration_id") == reconciled_outcome.regeneration_id for o in outcomes
+            ):
+                outcomes.append(reconciled_outcome.model_dump())
+            warnings.append(err_msg)
+            return {
+                "status": "running",
+                "current_stage": "targeted_regeneration",
+                "regeneration_attempts": attempt_number,
+                "regeneration_outcomes": outcomes,
+                "intelligence_status": "regeneration_interrupted",
+                "warnings": warnings,
+                "errors": errors,
+                "transitions": _record_transition(
+                    state,
+                    "targeted_regeneration",
+                    AgentName.REVIEWER.value,
+                    "regeneration_reconciled_interrupted",
+                ),
+            }
+
+        # Persist durable reservation BEFORE invoking synthesis
+        now_iso = datetime.now(timezone.utc).isoformat()
+        reservation_payload: dict[str, Any] = {
+            "idempotency_key": idempotency_key,
+            "workflow_run_id": wf_id,
+            "attempt_number": attempt_number,
+            "status": "pending",
+            "target_categories": target_cats,
+            "existing_accepted_preserved": len(existing_records),
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "outcome": None,
+            "resulting_records_path": None,
+        }
+        _write_reservation(reservation_payload)
+        reservation_payload["status"] = "running"
+        reservation_payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _write_reservation(reservation_payload)
 
         final_records, outcome = await TargetedRegenerator().regenerate(
             spec=spec,
@@ -775,26 +976,33 @@ def build_dataset_workflow_graph(
             context=context,
         )
         outcomes.append(outcome.model_dump())
-        next_attempts = prev_attempts + 1
 
         if outcome.newly_accepted_count > 0:
-            if context.storage_service is not None and state.get("project_slug"):
-                prefix = workflow_artifact_prefix(state.get("workflow_run_id"))
+            regen_rel_path: str | None = None
+            if storage is not None and slug:
+                regen_rel_path = (
+                    f"{prefix}03_generation/targeted_regen_attempt_{attempt_number}.jsonl"
+                )
                 jsonl_bytes = (
                     "\n".join(json.dumps(r, ensure_ascii=False) for r in final_records) + "\n"
                 ).encode("utf-8")
-                context.storage_service.save_file(
-                    state["project_slug"],
-                    f"{prefix}03_generation/targeted_regen_attempt_{next_attempts}.jsonl",
-                    jsonl_bytes,
-                    overwrite=True,
-                )
+                storage.save_file(slug, regen_rel_path, jsonl_bytes, overwrite=True)
+
+            _write_reservation(
+                {
+                    **reservation_payload,
+                    "status": "completed",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "outcome": outcome.model_dump(),
+                    "resulting_records_path": regen_rel_path,
+                }
+            )
             return {
                 "status": "running",
                 "current_stage": "targeted_regeneration",
                 "candidate_records": final_records,
                 "curated_records": final_records,
-                "regeneration_attempts": next_attempts,
+                "regeneration_attempts": attempt_number,
                 "regeneration_outcomes": outcomes,
                 "intelligence_status": "regenerated",
                 "warnings": warnings,
@@ -807,6 +1015,15 @@ def build_dataset_workflow_graph(
                 ),
             }
 
+        _write_reservation(
+            {
+                **reservation_payload,
+                "status": "failed",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "outcome": outcome.model_dump(),
+                "resulting_records_path": None,
+            }
+        )
         warnings.append(
             "Targeted regeneration produced 0 newly accepted records; "
             "preserving existing accepted records."
@@ -814,7 +1031,7 @@ def build_dataset_workflow_graph(
         return {
             "status": "running",
             "current_stage": "targeted_regeneration",
-            "regeneration_attempts": next_attempts,
+            "regeneration_attempts": attempt_number,
             "regeneration_outcomes": outcomes,
             "intelligence_status": "regeneration_failed",
             "warnings": warnings,

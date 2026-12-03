@@ -112,8 +112,7 @@ def _base_state(
         "regeneration_attempts": 0,
         "regeneration_outcomes": [],
         "intelligence_reports_history": [],
-        "spec_schema_definition": schema_def
-        or {"schema_id": "qa-pairs", "schema_version": "v1"},
+        "spec_schema_definition": schema_def or {"schema_id": "qa-pairs", "schema_version": "v1"},
         "spec_taxonomy": taxonomy or {"classes": ["billing", "cancellation"]},
         "spec_language_requirements": {"primary_language": "en"},
         "spec_quality_requirements": {},
@@ -478,3 +477,320 @@ def test_workflow_api_default_off_opt_in_rbac_and_cancellation(tmp_path: Path) -
     cancelled_graph = build_dataset_workflow_graph(context=ctx, check_cancel=lambda: True)
     c_out = asyncio.run(cancelled_graph.ainvoke(_base_state(enable_targeted_regeneration=True)))  # type: ignore[arg-type]
     assert c_out["status"] == "cancelled"
+
+
+def test_crash_safe_regeneration_reservation_and_recovery_reconciliation(
+    tmp_path: Path,
+) -> None:
+    """Durable attempt reservation prevents duplicate synthesizer runs on crash/recovery."""
+    from app.storage import workflow_artifact_prefix
+
+    async def _scenario_interrupted_running() -> tuple[dict[str, Any], int]:
+        stub = _Phase9StubProvider(
+            responses=[
+                {
+                    "dataset_goal": "Support QA",
+                    "recommended_schema_id": "qa-pairs",
+                    "recommended_schema_version": "v1",
+                    "task_list": ["research", "synthesize"],
+                    "clarification_needed": False,
+                    "clarification_questions": [],
+                },
+                {"domain_summary": "QA", "recommended_sources": [], "key_concepts": []},
+                {
+                    "records": [
+                        {
+                            "record_id": "orig-1",
+                            "question": "Where is my billing invoice?",
+                            "answer": "Invoices tab.",
+                            "category": "billing",
+                            "origin": "synthetic",
+                        }
+                    ]
+                },
+                {"review_status": "passed", "summary": "OK", "findings": [], "recommendations": []},
+            ]
+        )
+        ctx, storage, _ = _make_context(tmp_path / "interrupted", provider=stub)
+        storage.create_project_workspace("phase9-proj")
+        ckpt = tmp_path / "interrupted" / "ckpt.sqlite"
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        async with AsyncSqliteSaver.from_conn_string(str(ckpt)) as saver:
+            graph = build_dataset_workflow_graph(context=ctx, checkpointer=saver)
+            state = _base_state(enable_targeted_regeneration=True, max_regeneration_attempts=2)
+            cfg: dict[str, Any] = {"configurable": {"thread_id": state["workflow_run_id"]}}
+            # Interrupt right before targeted_regeneration runs
+            await graph.ainvoke(
+                state,  # type: ignore[arg-type]
+                config=cfg,  # type: ignore[arg-type]
+                interrupt_before=["targeted_regeneration"],
+            )
+            calls_before_crash = stub.calls
+            # Simulate crash after durable reservation ('running') was written before synthesis
+            prefix = workflow_artifact_prefix(state["workflow_run_id"])
+            res_path = f"{prefix}04_intelligence/regeneration_attempts/attempt_1.json"
+            storage.save_file(
+                "phase9-proj",
+                res_path,
+                json.dumps(
+                    {
+                        "idempotency_key": f"{state['workflow_run_id']}:regen:attempt:1",
+                        "workflow_run_id": state["workflow_run_id"],
+                        "attempt_number": 1,
+                        "status": "running",
+                        "target_categories": ["cancellation"],
+                    }
+                ),
+                overwrite=True,
+            )
+            resumed = dict(await graph.ainvoke(None, config=cfg))  # type: ignore[arg-type]
+            # Synthesizer was NOT called again (only 3 calls before pause + 1 reviewer call = 4)
+            assert stub.calls == calls_before_crash + 1
+            return resumed, calls_before_crash
+
+    res_int, _ = asyncio.run(_scenario_interrupted_running())
+    assert res_int["regeneration_attempts"] == 1
+    assert res_int["intelligence_status"] == "regeneration_interrupted"
+    assert res_int["regeneration_outcomes"][0]["status"] == "failed"
+    assert len(res_int["curated_records"]) == 1
+
+    async def _scenario_completed_before_checkpoint() -> tuple[dict[str, Any], int]:
+        stub = _Phase9StubProvider(
+            responses=[
+                {
+                    "dataset_goal": "Support QA",
+                    "recommended_schema_id": "qa-pairs",
+                    "recommended_schema_version": "v1",
+                    "task_list": ["research", "synthesize"],
+                    "clarification_needed": False,
+                    "clarification_questions": [],
+                },
+                {"domain_summary": "QA", "recommended_sources": [], "key_concepts": []},
+                {
+                    "records": [
+                        {
+                            "record_id": "orig-1",
+                            "question": "Where is my billing invoice?",
+                            "answer": "Invoices tab.",
+                            "category": "billing",
+                            "origin": "synthetic",
+                        }
+                    ]
+                },
+                {"review_status": "passed", "summary": "OK", "findings": [], "recommendations": []},
+            ]
+        )
+        ctx, storage, _ = _make_context(tmp_path / "completed_crash", provider=stub)
+        storage.create_project_workspace("phase9-proj")
+        ckpt = tmp_path / "completed_crash" / "ckpt.sqlite"
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        async with AsyncSqliteSaver.from_conn_string(str(ckpt)) as saver:
+            graph = build_dataset_workflow_graph(context=ctx, checkpointer=saver)
+            state = _base_state(enable_targeted_regeneration=True, max_regeneration_attempts=2)
+            cfg: dict[str, Any] = {"configurable": {"thread_id": state["workflow_run_id"]}}
+            await graph.ainvoke(
+                state,  # type: ignore[arg-type]
+                config=cfg,  # type: ignore[arg-type]
+                interrupt_before=["targeted_regeneration"],
+            )
+            calls_before = stub.calls
+            prefix = workflow_artifact_prefix(state["workflow_run_id"])
+            rec_path = f"{prefix}03_generation/targeted_regen_attempt_1.jsonl"
+            restored = [
+                {
+                    "record_id": "orig-1",
+                    "question": "Where is my billing invoice?",
+                    "answer": "Invoices tab.",
+                    "category": "billing",
+                    "origin": "synthetic",
+                },
+                {
+                    "record_id": "regen-1",
+                    "question": "How do I cancel my subscription?",
+                    "answer": "Click Cancel Plan.",
+                    "category": "cancellation",
+                    "origin": "synthetic",
+                },
+            ]
+            storage.save_file(
+                "phase9-proj",
+                rec_path,
+                "\n".join(json.dumps(r) for r in restored) + "\n",
+                overwrite=True,
+            )
+            storage.save_file(
+                "phase9-proj",
+                f"{prefix}04_intelligence/regeneration_attempts/attempt_1.json",
+                json.dumps(
+                    {
+                        "idempotency_key": f"{state['workflow_run_id']}:regen:attempt:1",
+                        "workflow_run_id": state["workflow_run_id"],
+                        "attempt_number": 1,
+                        "status": "completed",
+                        "resulting_records_path": rec_path,
+                        "outcome": {
+                            "regeneration_id": "regen-completed-1",
+                            "reason": "Crash after completion",
+                            "target_categories": ["cancellation"],
+                            "max_attempts": 1,
+                            "attempts_executed": 1,
+                            "existing_accepted_preserved": 1,
+                            "newly_accepted_count": 1,
+                            "total_rejected_count": 0,
+                            "resulting_record_count": 2,
+                            "status": "succeeded",
+                            "attempts": [],
+                            "executed_at": "2026-12-03T00:00:00+00:00",
+                        },
+                    }
+                ),
+                overwrite=True,
+            )
+            resumed = dict(await graph.ainvoke(None, config=cfg))  # type: ignore[arg-type]
+            # Synthesizer was NOT re-invoked (only reviewer ran after reconciliation)
+            assert stub.calls == calls_before + 1
+            return resumed, calls_before
+
+    res_comp, _ = asyncio.run(_scenario_completed_before_checkpoint())
+    assert res_comp["regeneration_attempts"] == 1
+    assert res_comp["intelligence_status"] == "passed"
+    assert {r["record_id"] for r in res_comp["curated_records"]} == {"orig-1", "regen-1"}
+
+
+def test_shared_phase8_service_reuse_tabular_and_actionable_eligibility(
+    tmp_path: Path,
+) -> None:
+    """Graph reuses DatasetIntelligenceService; unrelated error findings do not regenerate."""
+    from app.intelligence import DatasetIntelligenceService
+
+    # 1) Unrelated error finding ([TODO] placeholder) with all classes covered -> NO regeneration
+    stub_unrelated = _Phase9StubProvider(
+        responses=[
+            {
+                "dataset_goal": "Support QA",
+                "recommended_schema_id": "qa-pairs",
+                "recommended_schema_version": "v1",
+                "task_list": ["research", "synthesize"],
+                "clarification_needed": False,
+                "clarification_questions": [],
+            },
+            {"domain_summary": "QA", "recommended_sources": [], "key_concepts": []},
+            {
+                "records": [
+                    {
+                        "record_id": "b-1",
+                        "question": "Where is my billing invoice [TODO]?",
+                        "answer": "Invoices tab.",
+                        "category": "billing",
+                        "origin": "synthetic",
+                    },
+                    {
+                        "record_id": "c-1",
+                        "question": "How do I cancel my plan?",
+                        "answer": "Cancel button.",
+                        "category": "cancellation",
+                        "origin": "synthetic",
+                    },
+                ]
+            },
+            {"review_status": "passed", "summary": "OK", "findings": [], "recommendations": []},
+        ]
+    )
+    ctx_u, storage_u, _ = _make_context(tmp_path / "unrelated", provider=stub_unrelated)
+    storage_u.create_project_workspace("phase9-proj")
+    graph_u = build_dataset_workflow_graph(context=ctx_u)
+
+    orig_analyze = DatasetIntelligenceService.analyze_in_memory
+    orig_diag = DatasetIntelligenceService.run_spec_diagnostics_for_spec
+    with (
+        patch.object(
+            DatasetIntelligenceService,
+            "analyze_in_memory",
+            autospec=True,
+            side_effect=orig_analyze,
+        ) as spy_analyze,
+        patch.object(
+            DatasetIntelligenceService,
+            "run_spec_diagnostics_for_spec",
+            autospec=True,
+            side_effect=orig_diag,
+        ) as spy_diag,
+        patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen,
+    ):
+        out_u = asyncio.run(
+            graph_u.ainvoke(
+                _base_state(enable_targeted_regeneration=True, target_size=2)  # type: ignore[arg-type]
+            )
+        )
+        spy_diag.assert_called_once()
+        spy_analyze.assert_called_once()
+        mock_regen.assert_not_called()
+
+    assert "text_malformed_or_missing_fields" in out_u["remaining_deficiencies"]
+    assert out_u["regeneration_attempts"] == 0
+    assert out_u["intelligence_report"]["text_summary"] is not None
+
+    # 2) Tabular dataset uses shared DatasetIntelligenceService and produces tabular_summary
+    stub_tab = _Phase9StubProvider(
+        responses=[
+            {
+                "dataset_goal": "Tabular metrics",
+                "recommended_schema_id": "qa-pairs",
+                "recommended_schema_version": "v1",
+                "task_list": ["research", "synthesize"],
+                "clarification_needed": False,
+                "clarification_questions": [],
+            },
+            {"domain_summary": "Tabular", "recommended_sources": [], "key_concepts": []},
+            {
+                "records": [
+                    {"record_id": "t-1", "age": 25, "segment": "gold", "origin": "synthetic"},
+                    {"record_id": "t-2", "age": 35, "segment": "silver", "origin": "synthetic"},
+                ]
+            },
+            {"review_status": "passed", "summary": "OK", "findings": [], "recommendations": []},
+        ]
+    )
+    ctx_t, storage_t, _ = _make_context(tmp_path / "tabular", provider=stub_tab)
+    storage_t.create_project_workspace("phase9-proj")
+    tab_state = _base_state(
+        enable_targeted_regeneration=True,
+        target_size=2,
+        taxonomy={"classes": ["gold", "silver"], "label_field": "segment"},
+        schema_def={
+            "modality": "tabular",
+            "fields": [
+                {"name": "record_id", "field_type": "string", "required": True},
+                {"name": "age", "field_type": "integer", "required": True},
+                {"name": "segment", "field_type": "string", "required": True},
+                {"name": "origin", "field_type": "string", "required": True},
+            ],
+        },
+    )
+    tab_state["dataset_type"] = "tabular"
+    # Note: validator_node requires a registered schema_id; use DatasetIntelligenceService directly
+    # for tabular schema-free or verify tabular analyze_in_memory via intelligence_analysis_node:
+    from app.database.models.dataset_spec import DatasetSpecification
+
+    tab_spec = DatasetSpecification(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        version=1,
+        dataset_name="TabMetrics",
+        dataset_type="tabular",
+        description="Tabular dataset test",
+        target_size=2,
+        schema_definition=tab_state["spec_schema_definition"],
+        taxonomy=tab_state["spec_taxonomy"],
+    )
+    tab_rep = DatasetIntelligenceService(storage=storage_t).analyze_in_memory(
+        spec=tab_spec,
+        records=[{"record_id": "t-1", "age": 25, "segment": "gold"}],
+        project_slug="phase9-proj",
+        workflow_run_id=tab_state["workflow_run_id"],
+        persist=True,
+    )
+    assert tab_rep.modality == "tabular"
+    assert tab_rep.tabular_summary is not None
+    assert tab_rep.coverage_analysis.missing_categories == ["silver"]
+    assert len(storage_t.list_files("phase9-proj")) >= 1

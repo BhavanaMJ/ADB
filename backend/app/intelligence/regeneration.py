@@ -28,10 +28,11 @@ _CATEGORY_FIELD_CANDIDATES = (
 )
 
 
-def _resolve_category_field(
+def resolve_category_field(
     spec: DatasetSpecification,
     schema: DatasetSchemaDefinition,
 ) -> str | None:
+    """Resolve the category/label field from specification taxonomy or schema fields."""
     tax = spec.taxonomy or {}
     for key in ("label_field", "category_field"):
         val = tax.get(key)
@@ -43,7 +44,10 @@ def _resolve_category_field(
     return None
 
 
-def _build_inline_schema_definition(spec: DatasetSpecification) -> DatasetSchemaDefinition | None:
+_resolve_category_field = resolve_category_field
+
+
+def build_inline_schema_definition(spec: DatasetSpecification) -> DatasetSchemaDefinition | None:
     schema_def = spec.schema_definition or {}
     raw_fields = schema_def.get("fields") or schema_def.get("columns")
     if not isinstance(raw_fields, list) or not raw_fields:
@@ -110,7 +114,7 @@ class TargetedRegenerator:
 
         schema_id = str((spec.schema_definition or {}).get("schema_id") or "").strip()
         schema_version = str((spec.schema_definition or {}).get("schema_version") or "v1")
-        inline_schema = _build_inline_schema_definition(spec)
+        inline_schema = build_inline_schema_definition(spec)
 
         registered_schema: DatasetSchemaDefinition | None = None
         schema_error: str | None = None
