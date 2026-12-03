@@ -182,13 +182,15 @@ export const apiClient = {
   startWorkflow(
     projectId: string,
     specificationId: string,
-    acquiredSourceItemIds: string[] = []
+    acquiredSourceItemIds: string[] = [],
+    enableTargetedRegeneration = false
   ): Promise<WorkflowRun> {
     return request<WorkflowRun>(`/api/v1/projects/${projectId}/workflows`, {
       method: "POST",
       body: JSON.stringify({
         specification_id: specificationId,
         acquired_source_item_ids: acquiredSourceItemIds,
+        enable_targeted_regeneration: enableTargetedRegeneration,
       }),
     });
   },

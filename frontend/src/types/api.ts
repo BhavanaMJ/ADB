@@ -166,6 +166,7 @@ export interface WorkflowRun {
   current_stage: string | null;
   revision_count: number;
   max_revisions: number;
+  enable_targeted_regeneration?: boolean;
   cancellation_requested: boolean;
   clarification_request: Record<string, unknown> | null;
   warnings: string[];

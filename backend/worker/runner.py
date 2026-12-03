@@ -977,6 +977,16 @@ class WorkflowWorker:
                 "acquired_sources": acquired_sources,
                 "provenance_summary": provenance_summary,
                 "batch_size": int(spec.generation_configuration.get("batch_size") or 5),
+                "enable_targeted_regeneration": bool(run.enable_targeted_regeneration),
+                "max_regeneration_attempts": 2,
+                "regeneration_attempts": 0,
+                "regeneration_outcomes": [],
+                "intelligence_reports_history": [],
+                "spec_schema_definition": dict(spec.schema_definition or {}),
+                "spec_taxonomy": dict(spec.taxonomy or {}),
+                "spec_language_requirements": dict(spec.language_requirements or {}),
+                "spec_quality_requirements": dict(spec.quality_requirements or {}),
+                "spec_acceptance_criteria": dict(spec.acceptance_criteria or {}),
                 "status": "running",
                 "current_stage": run.current_stage,
                 "revision_count": run.revision_count,
@@ -1070,6 +1080,9 @@ class WorkflowWorker:
                         merged["human_decision"] = human_decision
                         merged["clarification_request"] = None
                         merged["status"] = "running"
+                        merged["enable_targeted_regeneration"] = bool(
+                            initial_state["enable_targeted_regeneration"]
+                        )
                         merged["resume_from_stage"] = initial_state.get("resume_from_stage")
                         return dict(
                             await graph.ainvoke(merged, config=config)  # type: ignore[arg-type]
@@ -1179,6 +1192,24 @@ class WorkflowWorker:
                     "validation_result": final_state.get("validation_result"),
                     "export_result": final_state.get("export_result"),
                     "benchmark_result": bench_summary or None,
+                    "enable_targeted_regeneration": bool(
+                        final_state.get("enable_targeted_regeneration", False)
+                    ),
+                    "spec_diagnostics_result": final_state.get("spec_diagnostics_result"),
+                    "intelligence_report": final_state.get("intelligence_report"),
+                    "intelligence_reports_history": (
+                        final_state.get("intelligence_reports_history") or []
+                    ),
+                    "regeneration_attempts": int(
+                        final_state.get("regeneration_attempts") or 0
+                    ),
+                    "regeneration_outcomes": (
+                        final_state.get("regeneration_outcomes") or []
+                    ),
+                    "intelligence_status": final_state.get("intelligence_status"),
+                    "remaining_deficiencies": (
+                        final_state.get("remaining_deficiencies") or []
+                    ),
                 },
                 completed_at=datetime.now(timezone.utc) if is_terminal else None,
             )

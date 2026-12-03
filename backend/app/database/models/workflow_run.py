@@ -57,6 +57,9 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     current_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
     revision_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_revisions: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    enable_targeted_regeneration: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
     cancellation_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     clarification_request: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

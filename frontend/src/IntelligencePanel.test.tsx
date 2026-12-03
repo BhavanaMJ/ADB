@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { IntelligencePanel } from "./components/IntelligencePanel";
+import { WorkflowPanel } from "./components/WorkflowPanel";
 import { apiClient } from "./api/client";
 import type {
   AuthUser,
@@ -311,5 +312,129 @@ describe("IntelligencePanel Phase 8 UI", () => {
       }
     }
   );
+});
+
+describe("WorkflowPanel Phase 9 Intelligence & Opt-In", () => {
+  it("defaults targeted regeneration to OFF, supports explicit opt-in, and renders summary", async () => {
+    const onStartWorkflow = vi.fn().mockResolvedValue(undefined);
+    const noop = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <WorkflowPanel
+        specifications={[sampleSpec]}
+        workflows={[
+          {
+            id: "wf-9",
+            project_id: "proj-1",
+            specification_id: "spec-1",
+            status: "completed_with_warnings",
+            current_stage: "exporter",
+            revision_count: 0,
+            max_revisions: 2,
+            enable_targeted_regeneration: true,
+            cancellation_requested: false,
+            clarification_request: null,
+            warnings: [],
+            errors: [],
+            output_summary: {
+              spec_diagnostics_result: { valid_for_generation: true, error_count: 0 },
+              intelligence_status: "passed",
+              regeneration_attempts: 1,
+              remaining_deficiencies: ["underrepresented:cancellation"],
+            },
+            started_at: null,
+            completed_at: null,
+            created_at: "2026-12-03T00:00:00Z",
+            updated_at: "2026-12-03T00:00:00Z",
+          },
+        ]}
+        activeDetail={{
+          id: "wf-9",
+          project_id: "proj-1",
+          specification_id: "spec-1",
+          status: "completed_with_warnings",
+          current_stage: "exporter",
+          revision_count: 0,
+          max_revisions: 2,
+          enable_targeted_regeneration: true,
+          cancellation_requested: false,
+          clarification_request: null,
+          warnings: [],
+          errors: [],
+          output_summary: {
+            spec_diagnostics_result: { valid_for_generation: true, error_count: 0 },
+            intelligence_status: "passed",
+            regeneration_attempts: 1,
+            remaining_deficiencies: ["underrepresented:cancellation"],
+          },
+          started_at: null,
+          completed_at: null,
+          created_at: "2026-12-03T00:00:00Z",
+          updated_at: "2026-12-03T00:00:00Z",
+          agent_runs: [],
+          events: [],
+        }}
+        loading={false}
+        canModify={true}
+        onStartWorkflow={onStartWorkflow}
+        onSelectWorkflow={noop}
+        onRefreshWorkflow={noop}
+        onCancelWorkflow={noop}
+        onSupplyDecision={noop}
+      />
+    );
+
+    const checkbox = screen.getByLabelText(
+      "Enable targeted regeneration for this workflow"
+    );
+    expect(checkbox).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Workflow" }));
+    await waitFor(() =>
+      expect(onStartWorkflow).toHaveBeenCalledWith("spec-1", [], false)
+    );
+
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Start Workflow" }));
+    await waitFor(() =>
+      expect(onStartWorkflow).toHaveBeenCalledWith("spec-1", [], true)
+    );
+
+    expect(
+      screen.getByText(/Intelligence & Regeneration Summary/)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Enabled \(opt-in\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Regeneration Attempts: 1/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/underrepresented:cancellation/)
+    ).toBeInTheDocument();
+  });
+
+  it("hides workflow start and regeneration opt-in for read-only roles", () => {
+    const noop = vi.fn().mockResolvedValue(undefined);
+    render(
+      <WorkflowPanel
+        specifications={[sampleSpec]}
+        workflows={[]}
+        activeDetail={null}
+        loading={false}
+        canModify={false}
+        onStartWorkflow={noop}
+        onSelectWorkflow={noop}
+        onRefreshWorkflow={noop}
+        onCancelWorkflow={noop}
+        onSupplyDecision={noop}
+      />
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Start Workflow" })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Enable targeted regeneration for this workflow")
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/Read-only workflow view/)).toBeInTheDocument();
+  });
 });
 

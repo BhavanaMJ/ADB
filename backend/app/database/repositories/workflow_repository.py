@@ -31,6 +31,7 @@ class WorkflowRepository:
         project_id: uuid.UUID,
         specification_id: uuid.UUID,
         max_revisions: int = 2,
+        enable_targeted_regeneration: bool = False,
         acquired_source_item_ids: list[str] | None = None,
     ) -> WorkflowRun:
         """Create and flush a new pending WorkflowRun."""
@@ -39,6 +40,7 @@ class WorkflowRepository:
             specification_id=specification_id,
             status=WorkflowStatus.PENDING,
             max_revisions=max_revisions,
+            enable_targeted_regeneration=bool(enable_targeted_regeneration),
             acquired_source_item_ids=list(acquired_source_item_ids or []),
         )
         self._db.add(run)

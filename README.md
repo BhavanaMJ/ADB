@@ -2,7 +2,7 @@
 
 **ADB (Autonomous Dataset Builder)** is an independent, modular, multi-agent dataset production platform designed with a local-first architecture that supports future cloud deployment.
 
-> **Current Status:** Phase 7 — Identity, Authentication & Role-Based Access Control (Local Argon2id Accounts, Revocable Opaque Sessions, CSRF Protection, Project-Scoped RBAC & Authenticated Governance Actors; Local-First Default Preserved).
+> **Current Status:** Phase 8 Completed (Text + Tabular Dataset Intelligence & Targeted Regeneration) · Phase 9 Implemented on Branch (Intelligence-Aware LangGraph Workflow Orchestration with Automatic Analysis & Default-Off Opt-In Targeted Regeneration; Local-First Default Preserved).
 
 ## Architecture Overview
 

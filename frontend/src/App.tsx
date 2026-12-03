@@ -298,14 +298,16 @@ export function App() {
 
   async function handleStartWorkflow(
     specificationId: string,
-    acquiredSourceItemIds: string[] = []
+    acquiredSourceItemIds: string[] = [],
+    enableTargetedRegeneration = false
   ) {
     if (!selectedProject) return;
     try {
       const created = await apiClient.startWorkflow(
         selectedProject.id,
         specificationId,
-        acquiredSourceItemIds
+        acquiredSourceItemIds,
+        enableTargetedRegeneration
       );
       setWorkflows((prev) => [created, ...prev]);
       const detail = await apiClient.getWorkflowDetail(created.id);
@@ -496,6 +498,7 @@ export function App() {
                   activeDetail={activeWorkflowDetail}
                   loading={loadingWorkflows}
                   acquiredItems={acquiredItems}
+                  canModify={canModifyIntelligence}
                   onStartWorkflow={handleStartWorkflow}
                   onSelectWorkflow={handleSelectWorkflow}
                   onRefreshWorkflow={handleRefreshWorkflow}

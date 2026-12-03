@@ -44,3 +44,11 @@
 - Project-scoped RBAC (`ADMIN`, `PROJECT_OWNER`, `CONTRIBUTOR`, `REVIEWER`, `VIEWER`) enforced across all project, workflow, acquisition, artifact, and governance API routes.
 - Secure CLI first-administrator bootstrap (`python -m app.auth.bootstrap`), authenticated governance actor binding (`actor_user_id`), and React login + admin/membership UI.
 
+## Phase 8 — Dataset Intelligence & Generation Optimization (Completed)
+- Text and tabular specification diagnostics (`SpecIntelligenceAnalyzer`), text duplicate/near-duplicate/imbalance/boilerplate/edge-case analysis (`TextIntelligenceAnalyzer`), and non-destructive tabular schema/null/type/outlier/correlation/leakage analysis (`TabularIntelligenceAnalyzer`).
+- Measured vs. heuristic coverage analysis (`CoverageAnalyzer`), versioned `DatasetIntelligenceReport` persistence (`ArtifactType.INTELLIGENCE`), fail-closed schema/category-guarded targeted regeneration (`TargetedRegenerator`), and React `IntelligencePanel` with project-role awareness.
+
+## Phase 9 — Intelligence-Aware Workflow Orchestration (In Progress / Implemented on Branch)
+- Integrated Phase 8 `spec_diagnostics` (pre-acquisition/generation blocking gate) and automatic `intelligence_analysis` into `app/workflows/graph.py`.
+- Added workflow-scoped `enable_targeted_regeneration` opt-in (`default=False` across `WorkflowRun`, Alembic `3da439239ad1`, `WorkflowStartRequest`, `WorkflowGraphState`, and `WorkflowPanel`), bounded `targeted_regeneration` -> `curator` -> `validator` -> `intelligence_analysis` loop, checkpointed recovery state, and React workflow opt-in/summary UI.
+

@@ -12,9 +12,11 @@ interface WorkflowPanelProps {
   activeDetail: WorkflowRunDetail | null;
   loading: boolean;
   acquiredItems?: AcquiredSourceItem[];
+  canModify?: boolean;
   onStartWorkflow: (
     specificationId: string,
-    acquiredSourceItemIds?: string[]
+    acquiredSourceItemIds?: string[],
+    enableTargetedRegeneration?: boolean
   ) => Promise<void>;
   onSelectWorkflow: (workflowRunId: string) => Promise<void>;
   onRefreshWorkflow: (workflowRunId: string) => Promise<void>;
@@ -31,6 +33,7 @@ export function WorkflowPanel({
   activeDetail,
   loading,
   acquiredItems = [],
+  canModify = true,
   onStartWorkflow,
   onSelectWorkflow,
   onRefreshWorkflow,
@@ -39,6 +42,8 @@ export function WorkflowPanel({
 }: WorkflowPanelProps) {
   const [selectedSpecId, setSelectedSpecId] = useState<string>("");
   const [selectedAcquiredIds, setSelectedAcquiredIds] = useState<string[]>([]);
+  const [enableTargetedRegeneration, setEnableTargetedRegeneration] =
+    useState<boolean>(false);
   const [decisionNote, setDecisionNote] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -57,7 +62,11 @@ export function WorkflowPanel({
     if (!effectiveSpecId) return;
     setBusy(true);
     try {
-      await onStartWorkflow(effectiveSpecId, selectedAcquiredIds);
+      await onStartWorkflow(
+        effectiveSpecId,
+        selectedAcquiredIds,
+        enableTargetedRegeneration
+      );
     } finally {
       setBusy(false);
     }
@@ -107,16 +116,47 @@ export function WorkflowPanel({
               ))
             )}
           </select>
-          <button
-            type="button"
-            disabled={!effectiveSpecId || busy}
-            onClick={() => void handleStart()}
-            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-          >
-            Start Workflow
-          </button>
+          {canModify && (
+            <button
+              type="button"
+              disabled={!effectiveSpecId || busy}
+              onClick={() => void handleStart()}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              Start Workflow
+            </button>
+          )}
         </div>
       </div>
+
+      {canModify ? (
+        <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
+          <label className="flex items-start gap-2 cursor-pointer text-slate-200">
+            <input
+              type="checkbox"
+              aria-label="Enable targeted regeneration for this workflow"
+              checked={enableTargetedRegeneration}
+              onChange={(e) => setEnableTargetedRegeneration(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              <span className="font-medium text-white">
+                Enable targeted regeneration for this workflow
+              </span>
+              <span className="block text-[11px] text-slate-400">
+                Dataset intelligence analysis runs automatically. Targeted
+                regeneration is opt-in and disabled by default (selected:{" "}
+                {enableTargetedRegeneration ? "ON" : "OFF"}).
+              </span>
+            </span>
+          </label>
+        </div>
+      ) : (
+        <p className="text-xs text-slate-400">
+          Read-only workflow view: contributor or owner role is required to
+          start workflows or enable targeted regeneration.
+        </p>
+      )}
 
       {selectableItems.length > 0 && (
         <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
@@ -229,6 +269,65 @@ export function WorkflowPanel({
                 </button>
               </div>
             </form>
+          )}
+
+          {activeDetail.output_summary && (
+            <div className="rounded border border-slate-800 bg-slate-900/60 p-3 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200">
+                  Intelligence &amp; Regeneration Summary
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  Targeted Regeneration:{" "}
+                  <strong className="text-slate-200">
+                    {activeDetail.enable_targeted_regeneration
+                      ? "Enabled (opt-in)"
+                      : "Disabled (default)"}
+                  </strong>
+                </span>
+              </div>
+              {Boolean(activeDetail.output_summary.spec_diagnostics_result) && (
+                <div className="text-slate-300">
+                  Spec Diagnostics:{" "}
+                  {(
+                    activeDetail.output_summary.spec_diagnostics_result as {
+                      valid_for_generation?: boolean;
+                      error_count?: number;
+                    }
+                  ).valid_for_generation
+                    ? "Valid"
+                    : `Blocked (${
+                        (
+                          activeDetail.output_summary
+                            .spec_diagnostics_result as {
+                            error_count?: number;
+                          }
+                        ).error_count ?? 1
+                      } error(s))`}
+                </div>
+              )}
+              {Boolean(activeDetail.output_summary.intelligence_status) && (
+                <div className="text-slate-300">
+                  Intelligence Status:{" "}
+                  <strong className="text-indigo-300">
+                    {String(activeDetail.output_summary.intelligence_status)}
+                  </strong>{" "}
+                  · Regeneration Attempts:{" "}
+                  {Number(activeDetail.output_summary.regeneration_attempts ?? 0)}
+                </div>
+              )}
+              {Array.isArray(activeDetail.output_summary.remaining_deficiencies) &&
+                (activeDetail.output_summary.remaining_deficiencies as string[])
+                  .length > 0 && (
+                  <div className="text-amber-300">
+                    Remaining Deficiencies:{" "}
+                    {(
+                      activeDetail.output_summary
+                        .remaining_deficiencies as string[]
+                    ).join(", ")}
+                  </div>
+                )}
+            </div>
           )}
 
           {activeDetail.warnings.length > 0 && (

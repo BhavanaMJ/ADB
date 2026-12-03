@@ -22,6 +22,14 @@ class WorkflowGraphState(TypedDict, total=False):
     acquired_sources: list[dict[str, Any]]
     provenance_summary: dict[str, Any] | None
     batch_size: int
+    enable_targeted_regeneration: bool
+    max_regeneration_attempts: int
+
+    spec_schema_definition: dict[str, Any]
+    spec_taxonomy: dict[str, Any]
+    spec_language_requirements: dict[str, Any]
+    spec_quality_requirements: dict[str, Any]
+    spec_acceptance_criteria: dict[str, Any]
 
     status: str
     current_stage: str | None
@@ -35,11 +43,18 @@ class WorkflowGraphState(TypedDict, total=False):
     human_decision: dict[str, Any] | None
 
     plan: dict[str, Any] | None
+    spec_diagnostics_result: dict[str, Any] | None
     research: dict[str, Any] | None
     candidate_records: list[dict[str, Any]]
     curated_records: list[dict[str, Any]]
     deduplication_result: dict[str, Any] | None
     validation_result: dict[str, Any] | None
+    intelligence_report: dict[str, Any] | None
+    intelligence_reports_history: list[dict[str, Any]]
+    regeneration_attempts: int
+    regeneration_outcomes: list[dict[str, Any]]
+    intelligence_status: str | None
+    remaining_deficiencies: list[str]
     review_result: dict[str, Any] | None
     benchmark_result: dict[str, Any] | None
     export_result: dict[str, Any] | None

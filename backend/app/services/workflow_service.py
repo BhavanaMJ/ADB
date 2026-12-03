@@ -36,6 +36,7 @@ class WorkflowStartRequest(BaseModel):
 
     specification_id: uuid.UUID
     max_revisions: int = Field(default=2, ge=0, le=5)
+    enable_targeted_regeneration: bool = Field(default=False)
     acquired_source_item_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
@@ -89,6 +90,7 @@ class WorkflowRunResponse(BaseModel):
     current_stage: str | None
     revision_count: int
     max_revisions: int
+    enable_targeted_regeneration: bool = False
     cancellation_requested: bool
     clarification_request: dict[str, Any] | None
     warnings: list[str]
@@ -117,6 +119,7 @@ def _to_run_response(run: WorkflowRun) -> WorkflowRunResponse:
         current_stage=run.current_stage,
         revision_count=run.revision_count,
         max_revisions=run.max_revisions,
+        enable_targeted_regeneration=bool(run.enable_targeted_regeneration),
         cancellation_requested=run.cancellation_requested,
         clarification_request=run.clarification_request,
         warnings=run.warnings,
@@ -232,12 +235,14 @@ class WorkflowService:
             project_id=project_id,
             specification_id=payload.specification_id,
             max_revisions=payload.max_revisions,
+            enable_targeted_regeneration=bool(payload.enable_targeted_regeneration),
             acquired_source_item_ids=validated_item_ids,
         )
         self._workflows.add_event(
             workflow_run_id=run.id,
             event_type="status_changed",
             message="Workflow enqueued",
+            payload={"enable_targeted_regeneration": bool(run.enable_targeted_regeneration)},
         )
         self._db.commit()
         self._worker.enqueue(run.id)
