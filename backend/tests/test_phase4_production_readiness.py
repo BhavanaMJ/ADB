@@ -101,9 +101,12 @@ class FakeS3Client:
         Body: bytes,  # noqa: N803
         Metadata: dict[str, str] | None = None,  # noqa: N803
         ContentType: str | None = None,  # noqa: N803, ARG002
+        IfNoneMatch: str | None = None,  # noqa: N803
     ) -> dict[str, Any]:
         self._check_access(Bucket, "put_object")
         with self._lock:
+            if IfNoneMatch == "*" and Key in self._objects:
+                raise _FakeClientError("PreconditionFailed", 412)
             self._objects[Key] = (bytes(Body), dict(Metadata or {}), datetime.now(timezone.utc))
         return {}
 
@@ -314,8 +317,7 @@ def test_s3_storage_crud_isolation_checksum_large_file_and_errors(tmp_path: Path
     big_meta = svc.save_file("proj-a", "07_packaging/big.bin", big, overwrite=True)
     assert big_meta.size_bytes == len(big)
     assert (
-        s3.calculate_checksum("proj-a", "07_packaging/big.bin")
-        == hashlib.sha256(big).hexdigest()
+        s3.calculate_checksum("proj-a", "07_packaging/big.bin") == hashlib.sha256(big).hexdigest()
     )
     usage = svc.get_project_storage_usage("proj-a")
     assert usage.exists is True
@@ -356,9 +358,7 @@ def test_s3_storage_crud_isolation_checksum_large_file_and_errors(tmp_path: Path
         proj_svc = ProjectService(db=db, storage=svc)
         from app.api.schemas import ProjectCreateRequest
 
-        created = proj_svc.create_project(
-            ProjectCreateRequest(name="Proj A", category="qa")
-        )
+        created = proj_svc.create_project(ProjectCreateRequest(name="Proj A", category="qa"))
         # Re-seed file under created.slug ("proj-a") to verify restoration on DB commit failure
         svc.save_file(created.slug, "01_raw/data.jsonl", b'{"a":1}\n', overwrite=True)
         # Simulate DB commit failure after staging
@@ -417,7 +417,7 @@ def _build_test_app(
 def test_request_id_sanitization_logging_health_and_metrics(tmp_path: Path) -> None:
     """Request correlation sanitizes headers, health separates liveness/readiness, metrics work."""
     assert sanitize_request_id("valid-req_123.abc") == "valid-req_123.abc"
-    injected = sanitize_request_id("bad\n{\"injected\":true}")
+    injected = sanitize_request_id('bad\n{"injected":true}')
     assert "\n" not in injected and len(injected) == 32
 
     token = request_id_var.set("corr-42")

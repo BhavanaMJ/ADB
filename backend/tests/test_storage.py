@@ -109,3 +109,109 @@ def test_permission_error_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(StoragePermissionError):
         storage.read_file("perm-proj", "00_requirements/a.txt")
+
+
+def test_local_storage_concurrent_create_if_absent_is_atomic(tmp_path: Path) -> None:
+    """Two concurrent overwrite=False saves produce one success, one FileAlreadyExistsError."""
+    import threading
+
+    storage = LocalStorage(tmp_path)
+    storage.create_project_workspace("race-proj")
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    def _worker(tag: str) -> None:
+        barrier.wait(timeout=5)
+        try:
+            storage.save_file(
+                "race-proj",
+                "04_intelligence/attempt_1.json",
+                f'{{"owner":"{tag}"}}',
+                overwrite=False,
+            )
+            with lock:
+                results.append(("ok", tag))
+        except FileAlreadyExistsError:
+            with lock:
+                results.append(("exists", tag))
+
+    t1 = threading.Thread(target=_worker, args=("w1",))
+    t2 = threading.Thread(target=_worker, args=("w2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    ok_tags = [tag for status, tag in results if status == "ok"]
+    exists_tags = [tag for status, tag in results if status == "exists"]
+    assert len(ok_tags) == 1
+    assert len(exists_tags) == 1
+    winner = ok_tags[0]
+    assert storage.read_file("race-proj", "04_intelligence/attempt_1.json") == (
+        f'{{"owner":"{winner}"}}'.encode()
+    )
+    # No leftover temporary files
+    parent_dir = tmp_path / "race-proj" / "04_intelligence"
+    assert [p.name for p in parent_dir.iterdir()] == ["attempt_1.json"]
+
+    # overwrite=True still replaces existing content
+    storage.save_file("race-proj", "04_intelligence/attempt_1.json", "replaced", overwrite=True)
+    assert storage.read_file("race-proj", "04_intelligence/attempt_1.json") == b"replaced"
+
+
+def test_s3_storage_conditional_create_if_absent_and_overwrite() -> None:
+    """S3Storage uses IfNoneMatch='*', maps 412/409 to FileAlreadyExistsError, and fails closed."""
+    from typing import Any
+
+    from app.storage import S3Storage, StorageError
+
+    class _MockClientError(Exception):
+        def __init__(self, code: str, status: int) -> None:
+            super().__init__(code)
+            self.response = {
+                "Error": {"Code": code},
+                "ResponseMetadata": {"HTTPStatusCode": status},
+            }
+
+    class _MockS3:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.objects: dict[str, bytes] = {}
+            self.conflict_code: tuple[str, int] = ("PreconditionFailed", 412)
+            self.reject_if_none_match = False
+
+        def put_object(self, **kwargs: Any) -> dict[str, Any]:
+            if self.reject_if_none_match and "IfNoneMatch" in kwargs:
+                raise TypeError("unexpected keyword argument 'IfNoneMatch'")
+            self.calls.append(kwargs)
+            key = kwargs["Key"]
+            if kwargs.get("IfNoneMatch") == "*" and key in self.objects:
+                raise _MockClientError(*self.conflict_code)
+            self.objects[key] = kwargs["Body"]
+            return {}
+
+    client = _MockS3()
+    s3 = S3Storage(bucket="test-bucket", prefix="adb", client=client)
+
+    s3.save_file("p1", "04_intelligence/res.json", b"first", overwrite=False)
+    assert client.calls[-1].get("IfNoneMatch") == "*"
+    assert client.objects["adb/p1/04_intelligence/res.json"] == b"first"
+
+    with pytest.raises(FileAlreadyExistsError):
+        s3.save_file("p1", "04_intelligence/res.json", b"second", overwrite=False)
+    assert client.objects["adb/p1/04_intelligence/res.json"] == b"first"
+
+    client.conflict_code = ("ConditionalRequestConflict", 409)
+    with pytest.raises(FileAlreadyExistsError):
+        s3.save_file("p1", "04_intelligence/res.json", b"third", overwrite=False)
+    assert client.objects["adb/p1/04_intelligence/res.json"] == b"first"
+
+    s3.save_file("p1", "04_intelligence/res.json", b"updated", overwrite=True)
+    assert "IfNoneMatch" not in client.calls[-1]
+    assert client.objects["adb/p1/04_intelligence/res.json"] == b"updated"
+
+    # Backend that cannot honor IfNoneMatch fails closed with StorageError
+    client.reject_if_none_match = True
+    with pytest.raises(StorageError):
+        s3.save_file("p1", "04_intelligence/other.json", b"nope", overwrite=False)

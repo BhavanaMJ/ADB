@@ -1042,3 +1042,37 @@ def test_fail_closed_reservation_handling_all_error_modes(tmp_path: Path) -> Non
         "failed to persist initial regeneration reservation" in w.lower()
         for w in out_werr["warnings"]
     )
+
+    # 9. Real concurrent reservation creation race: read sees absent, then another writer wins
+    stub_race = _Phase9StubProvider(responses=_run_responses())
+    ctx_race, storage_race, _ = _make_context(tmp_path / "race", provider=stub_race)
+    storage_race.create_project_workspace("phase9-proj")
+    state_race = _base_state(enable_targeted_regeneration=True, target_size=2)
+    wf_race = state_race["workflow_run_id"]
+    res_path_race = (
+        f"{workflow_artifact_prefix(wf_race)}04_intelligence/regeneration_attempts/attempt_1.json"
+    )
+    winning_payload = json.dumps({"idempotency_key": f"{wf_race}:regen:attempt:1", "owner": "win"})
+    orig_race_read = storage_race.read_file
+
+    def _racy_read(project_slug: str, relative_path: str) -> bytes:
+        try:
+            return orig_race_read(project_slug, relative_path)
+        except Exception:
+            if relative_path == res_path_race:
+                # Simulate winning concurrent writer creating the file right after our read missed
+                storage_race.save_file(
+                    project_slug, relative_path, winning_payload, overwrite=False
+                )
+            raise
+
+    graph_race = build_dataset_workflow_graph(context=ctx_race)
+    with (
+        patch.object(storage_race, "read_file", side_effect=_racy_read),
+        patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen,
+    ):
+        out_race = asyncio.run(graph_race.ainvoke(state_race))  # type: ignore[arg-type]
+        mock_regen.assert_not_called()
+    assert out_race["regeneration_outcomes"][0]["status"] == "failed"
+    assert any("concurrent regeneration reservation" in w.lower() for w in out_race["warnings"])
+    assert orig_race_read("phase9-proj", res_path_race).decode("utf-8") == winning_payload

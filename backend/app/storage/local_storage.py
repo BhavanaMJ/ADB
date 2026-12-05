@@ -181,11 +181,6 @@ class LocalStorage(StorageBackend):
     ) -> FileMetadata:
         """Atomically write a file inside the project workspace."""
         target = self._paths.resolve_safe_path(project_slug, relative_path)
-        if target.exists() and not overwrite:
-            raise FileAlreadyExistsError(
-                f"File already exists and overwrite=False: {relative_path!r}"
-            )
-
         data = content.encode("utf-8") if isinstance(content, str) else content
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -196,10 +191,17 @@ class LocalStorage(StorageBackend):
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(tmp_path, target)
-            except Exception:
+                if overwrite:
+                    os.replace(tmp_path, target)
+                else:
+                    try:
+                        os.link(tmp_path, target)
+                    except FileExistsError as exc:
+                        raise FileAlreadyExistsError(
+                            f"File already exists and overwrite=False: {relative_path!r}"
+                        ) from exc
+            finally:
                 tmp_path.unlink(missing_ok=True)
-                raise
         except PermissionError as exc:
             raise StoragePermissionError(
                 f"Permission denied writing file {relative_path!r}"

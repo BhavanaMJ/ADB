@@ -64,7 +64,10 @@ def _map_s3_error(exc: Exception, *, context: str) -> StorageError:
         return StoragePermissionError(
             f"Storage permission/credential error ({context}): {code or exc}"
         )
-    if code in {"PreconditionFailed", "412"} or status == 412:
+    if code in {"PreconditionFailed", "412", "ConditionalRequestConflict", "409"} or status in {
+        409,
+        412,
+    }:
         return FileAlreadyExistsError(f"Object already exists ({context})")
     return StorageError(f"S3 storage error ({context}): {exc}")
 
@@ -187,15 +190,23 @@ class S3Storage(StorageBackend):
         rel = _normalize_relative_path(relative_path)
         data = content.encode("utf-8") if isinstance(content, str) else content
 
-        if not overwrite and self.file_exists(project_slug, rel):
-            raise FileAlreadyExistsError(
-                f"Object {rel!r} already exists in project {project_slug!r}"
-            )
-
         digest = hashlib.sha256(data).hexdigest()
         now = datetime.now(timezone.utc)
         try:
-            if len(data) > 5 * 1024 * 1024 and hasattr(self._client, "upload_fileobj"):
+            if not overwrite:
+                if len(data) > 5 * 1024 * 1024 * 1024:
+                    raise StorageError(
+                        "Atomic create-if-absent (overwrite=False) is not supported for objects "
+                        "larger than 5 GiB."
+                    )
+                self._client.put_object(
+                    Bucket=self._bucket,
+                    Key=key,
+                    Body=data,
+                    Metadata={"adb-sha256": digest},
+                    IfNoneMatch="*",
+                )
+            elif len(data) > 5 * 1024 * 1024 and hasattr(self._client, "upload_fileobj"):
                 self._client.upload_fileobj(
                     io.BytesIO(data),
                     self._bucket,
