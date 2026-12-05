@@ -260,9 +260,7 @@ def build_dataset_workflow_graph(
 
         plan_dict = res.output.model_dump()
         schema_id = (
-            state.get("schema_id")
-            or res.output.recommended_schema_id
-            or state["dataset_type"]
+            state.get("schema_id") or res.output.recommended_schema_id or state["dataset_type"]
         )
         return {
             "status": "running",
@@ -457,17 +455,52 @@ def build_dataset_workflow_graph(
             batch_id = f"batch-rev-{rev}-b{batch_idx}"
             batch_rel_path = f"{prefix}03_generation/batches/{batch_id}.json"
 
+            def _fail_batch_cache(reason_msg: str) -> dict[str, Any]:
+                errors.append(reason_msg)
+                return {
+                    "status": "failed",
+                    "current_stage": AgentName.SYNTHESIZER.value,
+                    "candidate_records": accumulated,
+                    "warnings": warnings,
+                    "errors": errors,
+                    "transitions": _record_transition(
+                        state,
+                        AgentName.SYNTHESIZER.value,
+                        "failed",
+                        "batch_cache_corrupt_or_unreadable",
+                    ),
+                }
+
             batch_records: list[dict[str, Any]] | None = None
             if storage is not None and slug:
                 try:
                     raw_cached = storage.read_file(slug, batch_rel_path)
-                    parsed_cached = json.loads(raw_cached.decode("utf-8"))
-                    if isinstance(parsed_cached, list):
-                        batch_records = [r for r in parsed_cached if isinstance(r, dict)]
                 except FileNotFoundStorageError:
                     batch_records = None
-                except Exception:
-                    batch_records = None
+                except Exception as exc:
+                    return _fail_batch_cache(
+                        f"Failed to read cached generation batch {batch_rel_path!r} "
+                        f"({type(exc).__name__}: {exc}); failing closed without overwriting "
+                        "or re-invoking synthesizer."
+                    )
+                else:
+                    try:
+                        parsed_cached = json.loads(raw_cached.decode("utf-8"))
+                    except Exception as exc:
+                        return _fail_batch_cache(
+                            f"Corrupted cached generation batch JSON in {batch_rel_path!r} "
+                            f"({type(exc).__name__}: {exc}); failing closed without "
+                            "overwriting or re-invoking synthesizer."
+                        )
+                    if not isinstance(parsed_cached, list) or any(
+                        not isinstance(item, dict) for item in parsed_cached
+                    ):
+                        return _fail_batch_cache(
+                            f"Invalid cached generation batch structure in {batch_rel_path!r} "
+                            "(expected JSON array of objects); failing closed without "
+                            "overwriting or re-invoking synthesizer."
+                        )
+                    batch_records = parsed_cached
 
             if batch_records is None:
                 res = await _run_with_retry(
@@ -505,12 +538,18 @@ def build_dataset_workflow_graph(
 
                 batch_records = list(res.output.records)
                 if storage is not None and slug:
-                    storage.save_file(
-                        slug,
-                        batch_rel_path,
-                        json.dumps(batch_records, indent=2),
-                        overwrite=True,
-                    )
+                    try:
+                        storage.save_file(
+                            slug,
+                            batch_rel_path,
+                            json.dumps(batch_records, indent=2),
+                            overwrite=False,
+                        )
+                    except FileAlreadyExistsError:
+                        return _fail_batch_cache(
+                            f"Concurrent batch artifact {batch_rel_path!r} already exists; "
+                            "failing closed without overwriting."
+                        )
 
             batches_executed += 1
 

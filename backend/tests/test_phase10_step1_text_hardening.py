@@ -512,3 +512,170 @@ def test_b5_kannada_english_script_diagnostics_and_dataset_card(tmp_path: Path) 
     assert rep.text_summary is not None
     assert rep.text_summary.script_diagnostics is not None
     assert rep.text_summary.script_diagnostics.records_mixed_kannada_latin == 1
+
+
+def test_b2_batch_cache_fail_closed_recovery_cases(tmp_path: Path) -> None:
+    """B2: Corrupt/unreadable batch cache fails closed without LLM call or overwrite."""
+    from unittest.mock import patch
+
+    from app.storage import StoragePermissionError
+
+    # Corrupt JSON, non-list JSON, and list with non-dict element
+    for case_name, bad_payload in [
+        ("corrupt_json", "{not-valid-json"),
+        ("non_list", json.dumps({"unexpected": "object"})),
+        ("non_dict_elem", json.dumps(["not-a-dict"])),
+    ]:
+        stub = _SequenceStubProvider(responses=[{"records": [_qa_record(1, "billing")]}])
+        ctx, storage = _make_ctx(tmp_path / case_name, provider=stub)
+        state = _base_workflow_state(target_size=2, batch_size=2)
+        prefix = workflow_artifact_prefix(state["workflow_run_id"])
+        batch_rel = f"{prefix}03_generation/batches/batch-rev-0-b0.json"
+        storage.save_file("p10-proj", batch_rel, bad_payload, overwrite=True)
+
+        graph = build_dataset_workflow_graph(context=ctx)
+        out = asyncio.run(graph.nodes["synthesizer"].ainvoke(state))  # type: ignore[arg-type]
+        assert out["status"] == "failed"
+        assert len(stub.synth_calls) == 0
+        assert any(batch_rel in err for err in out["errors"])
+        assert storage.read_file("p10-proj", batch_rel).decode("utf-8") == bad_payload
+
+    # Non-not-found storage read error (StoragePermissionError)
+    stub_err = _SequenceStubProvider(responses=[{"records": [_qa_record(1, "billing")]}])
+    ctx_err, storage_err = _make_ctx(tmp_path / "perm_err", provider=stub_err)
+    state_err = _base_workflow_state(target_size=2, batch_size=2)
+    prefix_err = workflow_artifact_prefix(state_err["workflow_run_id"])
+    batch_rel_err = f"{prefix_err}03_generation/batches/batch-rev-0-b0.json"
+    sentinel = '[{"record_id": "keep"}]'
+    storage_err.save_file("p10-proj", batch_rel_err, sentinel, overwrite=True)
+    orig_read = storage_err.read_file
+
+    def _perm_fail(project_slug: str, relative_path: str) -> bytes:
+        if relative_path == batch_rel_err:
+            raise StoragePermissionError("permission denied")
+        return orig_read(project_slug, relative_path)
+
+    graph_err = build_dataset_workflow_graph(context=ctx_err)
+    with patch.object(storage_err, "read_file", side_effect=_perm_fail):
+        out_err = asyncio.run(
+            graph_err.nodes["synthesizer"].ainvoke(state_err)  # type: ignore[arg-type]
+        )
+    assert out_err["status"] == "failed"
+    assert len(stub_err.synth_calls) == 0
+    assert any(batch_rel_err in err for err in out_err["errors"])
+    assert orig_read("p10-proj", batch_rel_err).decode("utf-8") == sentinel
+
+
+def test_b4_csv_value_level_roundtrip_and_corruption_detection(tmp_path: Path) -> None:
+    """B4: Value-level CSV verification checks all cell types and fails on altered values."""
+    from unittest.mock import patch
+
+    import pytest
+
+    from app.exporting.exceptions import ExportEngineError
+
+    storage = StorageService(LocalStorage(tmp_path / "csv_val"))
+    storage.create_project_workspace("csv-val")
+
+    records: list[dict[str, Any]] = [
+        {
+            "id": 1,
+            "score": 98.5,
+            "active": True,
+            "neg": "-5",
+            "text": 'Hello, "ಕನ್ನಡ" + English\nLine 2',
+            "nullable_field": None,
+            "meta": {"lang": "kn-en", "tags": ["a", "b"]},
+            "formula": "=SUM(A1:A2)",
+        }
+    ]
+    orig_snapshot = json.loads(json.dumps(records))
+    info = CsvExporter().export_records(
+        storage=storage,
+        project_slug="csv-val",
+        records=records,
+        relative_path="07_packaging/rich.csv",
+        protect_formula_injection=True,
+    )
+    assert info.verified is True
+    assert records == orig_snapshot  # underlying records never mutated
+
+    # Deliberately altered CSV read-back (with matching FileMetadata hash) must fail value check
+    tampered_csv = (
+        b"active,formula,id,meta,neg,nullable_field,score,text\n"
+        b'true,\'=SUM(A1:A2),1,"{""lang"": ""kn-en"", ""tags"": [""a"", ""b""]}"'
+        b",-5,,98.5,TAMPERED\n"
+    )
+    tampered_sha = hashlib.sha256(tampered_csv).hexdigest()
+
+    from app.storage.base import FileMetadata
+
+    def _fake_save(**kwargs: Any) -> tuple[FileMetadata, bool]:
+        from datetime import datetime, timezone
+
+        return (
+            FileMetadata(
+                relative_path=kwargs["relative_path"],
+                size_bytes=len(tampered_csv),
+                sha256=tampered_sha,
+                modified_at=datetime.now(timezone.utc),
+            ),
+            True,
+        )
+
+    with (
+        patch("app.exporting.csv_exporter.save_immutable_bytes", side_effect=_fake_save),
+        patch.object(storage, "read_file", return_value=tampered_csv),
+        pytest.raises(ExportEngineError, match="CSV round-trip value mismatch"),
+    ):
+        CsvExporter().export_records(
+            storage=storage,
+            project_slug="csv-val",
+            records=records,
+            relative_path="07_packaging/tampered.csv",
+            protect_formula_injection=True,
+        )
+
+
+def test_b3_workflow_level_taxonomy_propagation(tmp_path: Path) -> None:
+    """B3: LangGraph workflow propagates spec_taxonomy to validator_node."""
+    # Invalid taxonomy label reaches validator_node inside the compiled graph -> rejected
+    ctx_bad, _ = _make_ctx(tmp_path / "wf_bad_tax", provider=_SequenceStubProvider([]))
+    graph_bad = build_dataset_workflow_graph(context=ctx_bad)
+    state_bad = _base_workflow_state(target_size=1, batch_size=1)
+    state_bad["curated_records"] = [_qa_record(1, "unlisted_category")]
+    state_bad["max_revisions"] = 0
+    out_bad = asyncio.run(
+        graph_bad.nodes["validator"].ainvoke(state_bad)  # type: ignore[arg-type]
+    )
+    assert out_bad["status"] == "waiting_for_input"
+    assert out_bad["validation_result"]["passed"] is False
+    assert any(
+        "taxonomy" in issue["message"].lower()
+        for f in out_bad["validation_result"]["findings"]
+        for issue in f["issues"]
+    )
+
+    # Valid taxonomy label goes through actual full graph -> validator passes
+    stub_good = _SequenceStubProvider(
+        responses=[
+            {
+                "dataset_goal": "Support QA",
+                "recommended_schema_id": "qa-pairs",
+                "recommended_schema_version": "v1",
+                "task_list": ["research", "synthesize"],
+                "clarification_needed": False,
+                "clarification_questions": [],
+            },
+            {"domain_summary": "QA", "recommended_sources": [], "key_concepts": []},
+            {"records": [_qa_record(1, "billing")]},
+            {"review_status": "passed", "summary": "OK", "findings": [], "recommendations": []},
+        ]
+    )
+    ctx_good, _ = _make_ctx(tmp_path / "wf_good_tax", provider=stub_good)
+    graph_good = build_dataset_workflow_graph(context=ctx_good)
+    out_good = asyncio.run(
+        graph_good.ainvoke(_base_workflow_state(target_size=1, batch_size=1))  # type: ignore[arg-type]
+    )
+    assert out_good["validation_result"]["passed"] is True
+    assert out_good["validation_result"]["valid_count"] == 1

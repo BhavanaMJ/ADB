@@ -79,6 +79,7 @@ class CsvExporter:
                 )
 
         columns = _resolve_columns(records, schema)
+        expected_rows: list[dict[str, str]] = []
         buf = io.StringIO()
         if columns:
             writer = csv.DictWriter(
@@ -97,6 +98,7 @@ class CsvExporter:
                     )
                     for col in columns
                 }
+                expected_rows.append(row)
                 writer.writerow(row)
 
         payload_bytes = buf.getvalue().encode("utf-8")
@@ -122,11 +124,27 @@ class CsvExporter:
                     f"CSV header mismatch for {relative_path}: "
                     f"expected {columns}, read {reader.fieldnames}"
                 )
-            if len(parsed_rows) != len(records):
+            if len(parsed_rows) != len(expected_rows):
                 raise ExportEngineError(
                     f"CSV record count mismatch for {relative_path}: "
-                    f"expected {len(records)}, read {len(parsed_rows)}"
+                    f"expected {len(expected_rows)}, read {len(parsed_rows)}"
                 )
+            col_set = set(columns)
+            for row_idx, (expected_row, parsed_row) in enumerate(
+                zip(expected_rows, parsed_rows, strict=True)
+            ):
+                if set(parsed_row.keys()) != col_set:
+                    raise ExportEngineError(
+                        f"CSV column structure mismatch in {relative_path} at row {row_idx}: "
+                        f"expected {columns}, read {list(parsed_row.keys())}"
+                    )
+                for col in columns:
+                    if parsed_row.get(col) != expected_row[col]:
+                        raise ExportEngineError(
+                            f"CSV round-trip value mismatch in {relative_path} at row {row_idx}, "
+                            f"column {col!r}: expected {expected_row[col]!r}, "
+                            f"read {parsed_row.get(col)!r}"
+                        )
 
         return ExportedFileInfo(
             relative_path=meta.relative_path,
@@ -180,4 +198,3 @@ class CsvExporter:
                     )
                 )
         return exported
-
