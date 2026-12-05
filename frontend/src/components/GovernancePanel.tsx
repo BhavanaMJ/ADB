@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiClient } from "../api/client";
 import type {
   AuditEventEntry,
@@ -7,6 +7,7 @@ import type {
   QualityDecisionValue,
   ReleaseRecord,
   ReviewCase,
+  ReviewDecisionEntry,
   RightsDecisionValue,
   VerifiedEvidenceBundle,
   WorkflowRun,
@@ -86,6 +87,10 @@ export function GovernancePanel({
 
   // ChatGPT finding disposition
   const [findingRationale, setFindingRationale] = useState("");
+  const [submittingFinding, setSubmittingFinding] = useState<{
+    index: number;
+    disposition: "accepted" | "rejected" | "changes_requested";
+  } | null>(null);
 
   // Release approval & withdrawal
   const [releaseRationale, setReleaseRationale] = useState("");
@@ -128,58 +133,69 @@ export function GovernancePanel({
     }
   }, [projectId]);
 
-  const loadCaseDetails = useCallback(async (reviewCase: ReviewCase) => {
-    setLoadingDetails(true);
-    setError(null);
-    try {
-      const [ev, gateRes, audit] = await Promise.all([
-        apiClient.getReviewEvidence(reviewCase.id),
-        apiClient.evaluateReleaseGates(reviewCase.id),
-        apiClient.getReviewAuditHistory(reviewCase.id),
-      ]);
-      setEvidence(ev);
-      setGates(gateRes);
-      setAuditEvents(audit);
-      const nextDraft: Record<
-        string,
-        {
-          commercial: RightsDecisionValue;
-          redistribution: RightsDecisionValue;
-          attribution: string;
-          rationale: string;
-        }
-      > = {};
-      for (const rr of reviewCase.rights_reviews) {
-        nextDraft[rr.acquired_source_item_id] = {
-          commercial: rr.commercial_use_decision,
-          redistribution: rr.redistribution_decision,
-          attribution: rr.attribution_requirements ?? "",
-          rationale: rr.rationale ?? "",
-        };
+  const loadCaseDetails = useCallback(
+    async (reviewCase: ReviewCase, options?: { silent?: boolean }) => {
+      if (!options?.silent) {
+        setLoadingDetails(true);
       }
-      setRightsDraft(nextDraft);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load review evidence."
-      );
-    } finally {
-      setLoadingDetails(false);
-    }
-  }, []);
+      setError(null);
+      try {
+        const [ev, gateRes, audit] = await Promise.all([
+          apiClient.getReviewEvidence(reviewCase.id),
+          apiClient.evaluateReleaseGates(reviewCase.id),
+          apiClient.getReviewAuditHistory(reviewCase.id),
+        ]);
+        setEvidence(ev);
+        setGates(gateRes);
+        setAuditEvents(audit);
+        const nextDraft: Record<
+          string,
+          {
+            commercial: RightsDecisionValue;
+            redistribution: RightsDecisionValue;
+            attribution: string;
+            rationale: string;
+          }
+        > = {};
+        for (const rr of reviewCase.rights_reviews) {
+          nextDraft[rr.acquired_source_item_id] = {
+            commercial: rr.commercial_use_decision,
+            redistribution: rr.redistribution_decision,
+            attribution: rr.attribution_requirements ?? "",
+            rationale: rr.rationale ?? "",
+          };
+        }
+        setRightsDraft(nextDraft);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to load review evidence."
+        );
+      } finally {
+        if (!options?.silent) {
+          setLoadingDetails(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     void loadQueue();
   }, [loadQueue]);
 
+  const selectedCaseId = selectedCase?.id ?? null;
+  const selectedCaseRef = useRef<ReviewCase | null>(selectedCase);
+  selectedCaseRef.current = selectedCase;
+
   useEffect(() => {
-    if (selectedCase) {
-      void loadCaseDetails(selectedCase);
-    } else {
+    if (selectedCaseId && selectedCaseRef.current) {
+      void loadCaseDetails(selectedCaseRef.current);
+    } else if (!selectedCaseId) {
       setEvidence(null);
       setGates(null);
       setAuditEvents([]);
     }
-  }, [selectedCase, loadCaseDetails]);
+  }, [selectedCaseId, loadCaseDetails]);
 
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -278,11 +294,12 @@ export function GovernancePanel({
     findingIndex: number,
     disposition: "accepted" | "rejected" | "changes_requested"
   ) => {
-    if (!selectedCase) return;
+    if (!selectedCase || submittingFinding !== null) return;
     if (!findingRationale.trim()) {
       setError("Provide a rationale for the ChatGPT finding disposition.");
       return;
     }
+    setSubmittingFinding({ index: findingIndex, disposition });
     setError(null);
     setStatusMessage(null);
     try {
@@ -296,12 +313,23 @@ export function GovernancePanel({
         }
       );
       setSelectedCase(updated);
-      setStatusMessage(`Finding #${findingIndex} marked ${disposition}.`);
-      await loadCaseDetails(updated);
+      setCases((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      const dispositionLabel =
+        disposition === "accepted"
+          ? "accepted"
+          : disposition === "rejected"
+            ? "dismissed"
+            : "marked as changes requested";
+      setStatusMessage(
+        `Finding #${findingIndex + 1} disposition recorded (${dispositionLabel}).`
+      );
+      await loadCaseDetails(updated, { silent: true });
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to record finding disposition."
       );
+    } finally {
+      setSubmittingFinding(null);
     }
   };
 
@@ -580,7 +608,7 @@ export function GovernancePanel({
             ))}
           </div>
 
-          {loadingDetails ? (
+          {loadingDetails && !evidence ? (
             <p className="text-xs text-slate-400">Loading verified evidence...</p>
           ) : (
             <>
@@ -867,48 +895,109 @@ export function GovernancePanel({
                         placeholder="Rationale for finding disposition"
                         className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-white"
                       />
-                      {chatgptFindings.map((f, idx) => (
-                        <div
-                          key={idx}
-                          className="rounded border border-slate-800 bg-slate-900/70 p-2.5 space-y-2"
-                        >
-                          <p>
-                            <strong>[{f.severity}]</strong> {f.message}
-                          </p>
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleFindingDisposition(idx, "accepted")
-                              }
-                              className="rounded bg-emerald-700 px-2 py-1 text-[11px] text-white"
-                            >
-                              Accept Finding
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleFindingDisposition(idx, "rejected")
-                              }
-                              className="rounded bg-slate-700 px-2 py-1 text-[11px] text-white"
-                            >
-                              Dismiss Finding
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleFindingDisposition(
-                                  idx,
-                                  "changes_requested"
-                                )
-                              }
-                              className="rounded bg-amber-700 px-2 py-1 text-[11px] text-white"
-                            >
-                              Request Changes
-                            </button>
+                      {chatgptFindings.map((f, idx) => {
+                        let recorded: ReviewDecisionEntry | undefined;
+                        for (const dec of selectedCase.decisions ?? []) {
+                          if (
+                            dec.decision_category === "chatgpt_finding" &&
+                            (dec.evidence_references ?? []).includes(
+                              `finding:${idx}`
+                            )
+                          ) {
+                            recorded = dec;
+                          }
+                        }
+                        const isBusy = submittingFinding !== null;
+                        const isThisAccepting =
+                          submittingFinding?.index === idx &&
+                          submittingFinding.disposition === "accepted";
+                        const isThisDismissing =
+                          submittingFinding?.index === idx &&
+                          submittingFinding.disposition === "rejected";
+                        const isThisRequesting =
+                          submittingFinding?.index === idx &&
+                          submittingFinding.disposition === "changes_requested";
+                        const badgeClass =
+                          recorded?.decision === "accepted"
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : recorded?.decision === "rejected"
+                              ? "border-slate-600 bg-slate-800 text-slate-300"
+                              : "border-amber-500/40 bg-amber-500/15 text-amber-300";
+                        const badgeLabel =
+                          recorded?.decision === "accepted"
+                            ? "Accepted"
+                            : recorded?.decision === "rejected"
+                              ? "Dismissed"
+                              : "Changes Requested";
+
+                        return (
+                          <div
+                            key={idx}
+                            className="rounded border border-slate-800 bg-slate-900/70 p-2.5 space-y-2"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <p>
+                                <strong>[{f.severity}]</strong> {f.message}
+                              </p>
+                              {recorded && (
+                                <span
+                                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${badgeClass}`}
+                                >
+                                  Disposition: {badgeLabel}
+                                </span>
+                              )}
+                            </div>
+                            {recorded && (
+                              <p className="text-[11px] text-slate-400">
+                                Recorded by{" "}
+                                <span className="text-slate-200">
+                                  {recorded.operator_id}
+                                </span>
+                                : &ldquo;{recorded.rationale}&rdquo;
+                              </p>
+                            )}
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleFindingDisposition(idx, "accepted")
+                                }
+                                className="rounded bg-emerald-700 px-2 py-1 text-[11px] text-white hover:bg-emerald-600 disabled:opacity-50"
+                              >
+                                {isThisAccepting ? "Accepting..." : "Accept Finding"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleFindingDisposition(idx, "rejected")
+                                }
+                                className="rounded bg-slate-700 px-2 py-1 text-[11px] text-white hover:bg-slate-600 disabled:opacity-50"
+                              >
+                                {isThisDismissing
+                                  ? "Dismissing..."
+                                  : "Dismiss Finding"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleFindingDisposition(
+                                    idx,
+                                    "changes_requested"
+                                  )
+                                }
+                                className="rounded bg-amber-700 px-2 py-1 text-[11px] text-white hover:bg-amber-600 disabled:opacity-50"
+                              >
+                                {isThisRequesting
+                                  ? "Requesting..."
+                                  : "Request Changes"}
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </>
                   )}
                 </div>

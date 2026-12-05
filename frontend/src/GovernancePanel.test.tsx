@@ -344,4 +344,205 @@ describe("GovernancePanel Phase 6 UI", () => {
       await screen.findByText("Corrupt manifest checksum")
     ).toBeInTheDocument();
   });
+
+  it("records ChatGPT finding dispositions (Accept, Dismiss, Request Changes), prevents duplicate clicks, and updates UI without flickering", async () => {
+    const evidenceWithFindings: VerifiedEvidenceBundle = {
+      ...baseEvidence,
+      chatgpt_review_imported: {
+        result: {
+          findings: [
+            { severity: "warning", message: "Class imbalance in billing" },
+            { severity: "info", message: "Check attribution string" },
+          ],
+        },
+      },
+    };
+    mockedClient.getReviewEvidence.mockResolvedValue(evidenceWithFindings);
+
+    let resolveAccept!: (value: ReviewCase) => void;
+    mockedClient.recordChatGPTFindingDisposition.mockImplementationOnce(
+      () =>
+        new Promise<ReviewCase>((resolve) => {
+          resolveAccept = resolve;
+        })
+    );
+
+    render(
+      <GovernancePanel
+        projectId="proj-1"
+        workflows={[sampleWorkflow]}
+        activeWorkflowId={sampleWorkflow.id}
+      />
+    );
+
+    await screen.findByText(/v1 \(wf-11111\)/);
+    fireEvent.click(screen.getByRole("tab", { name: "ChatGPT Findings" }));
+    expect(
+      await screen.findByText("Class imbalance in billing")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Check attribution string")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Finding Disposition Rationale"), {
+      target: { value: "Verified in export sample" },
+    });
+
+    const acceptButtons = screen.getAllByRole("button", {
+      name: "Accept Finding",
+    });
+    // Rapid double-click must only trigger 1 API call
+    fireEvent.click(acceptButtons[0]);
+    fireEvent.click(acceptButtons[0]);
+
+    expect(mockedClient.recordChatGPTFindingDisposition).toHaveBeenCalledTimes(
+      1
+    );
+    expect(mockedClient.recordChatGPTFindingDisposition).toHaveBeenCalledWith(
+      "rev-1111",
+      {
+        operator_id: "reviewer-1",
+        finding_index: 0,
+        disposition: "accepted",
+        rationale: "Verified in export sample",
+      }
+    );
+    expect(
+      screen.getByRole("button", { name: "Accepting..." })
+    ).toBeDisabled();
+
+    const acceptedCase: ReviewCase = {
+      ...baseCase,
+      decisions: [
+        {
+          id: "dec-0",
+          review_case_id: "rev-1111",
+          decision_category: "chatgpt_finding",
+          decision: "accepted",
+          operator_id: "reviewer-1",
+          rationale: "Verified in export sample",
+          evidence_references: ["finding:0"],
+          export_version: 1,
+          export_digest: "abc123def456",
+          created_at: "2026-12-05T00:00:00Z",
+        },
+      ],
+    };
+    resolveAccept(acceptedCase);
+
+    expect(
+      await screen.findByText("Disposition: Accepted")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Finding #1 disposition recorded \(accepted\)\./)
+    ).toBeInTheDocument();
+    // Tab content stayed mounted (no flicker back to loading) and other finding unchanged
+    expect(screen.getByText("Check attribution string")).toBeInTheDocument();
+    expect(screen.getAllByText(/Disposition:/)).toHaveLength(1);
+
+    // Dismiss Finding on finding #1
+    const dismissedCase: ReviewCase = {
+      ...acceptedCase,
+      decisions: [
+        ...acceptedCase.decisions,
+        {
+          id: "dec-1",
+          review_case_id: "rev-1111",
+          decision_category: "chatgpt_finding",
+          decision: "rejected",
+          operator_id: "reviewer-1",
+          rationale: "Not applicable",
+          evidence_references: ["finding:1"],
+          export_version: 1,
+          export_digest: "abc123def456",
+          created_at: "2026-12-05T00:01:00Z",
+        },
+      ],
+    };
+    mockedClient.recordChatGPTFindingDisposition.mockResolvedValueOnce(
+      dismissedCase
+    );
+    fireEvent.change(screen.getByLabelText("Finding Disposition Rationale"), {
+      target: { value: "Not applicable" },
+    });
+    const dismissButtons = screen.getAllByRole("button", {
+      name: "Dismiss Finding",
+    });
+    fireEvent.click(dismissButtons[1]);
+    expect(
+      await screen.findByText("Disposition: Dismissed")
+    ).toBeInTheDocument();
+
+    // Request Changes on finding #0
+    const changesCase: ReviewCase = {
+      ...dismissedCase,
+      decisions: [
+        ...dismissedCase.decisions,
+        {
+          id: "dec-2",
+          review_case_id: "rev-1111",
+          decision_category: "chatgpt_finding",
+          decision: "changes_requested",
+          operator_id: "reviewer-1",
+          rationale: "Rebalance classes",
+          evidence_references: ["finding:0"],
+          export_version: 1,
+          export_digest: "abc123def456",
+          created_at: "2026-12-05T00:02:00Z",
+        },
+      ],
+    };
+    mockedClient.recordChatGPTFindingDisposition.mockResolvedValueOnce(
+      changesCase
+    );
+    fireEvent.change(screen.getByLabelText("Finding Disposition Rationale"), {
+      target: { value: "Rebalance classes" },
+    });
+    const requestButtons = screen.getAllByRole("button", {
+      name: "Request Changes",
+    });
+    fireEvent.click(requestButtons[0]);
+    expect(
+      await screen.findByText("Disposition: Changes Requested")
+    ).toBeInTheDocument();
+  });
+
+  it("displays actionable error and preserves state when finding disposition fails", async () => {
+    const evidenceWithFindings: VerifiedEvidenceBundle = {
+      ...baseEvidence,
+      chatgpt_review_imported: {
+        result: {
+          findings: [{ severity: "error", message: "Missing attribution" }],
+        },
+      },
+    };
+    mockedClient.getReviewEvidence.mockResolvedValue(evidenceWithFindings);
+    mockedClient.recordChatGPTFindingDisposition.mockRejectedValueOnce(
+      new Error("Insufficient permissions to record disposition")
+    );
+
+    render(
+      <GovernancePanel
+        projectId="proj-1"
+        workflows={[sampleWorkflow]}
+        activeWorkflowId={sampleWorkflow.id}
+      />
+    );
+
+    await screen.findByText(/v1 \(wf-11111\)/);
+    fireEvent.click(screen.getByRole("tab", { name: "ChatGPT Findings" }));
+    expect(await screen.findByText("Missing attribution")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Finding Disposition Rationale"), {
+      target: { value: "Attempt accept" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Accept Finding" }));
+
+    expect(
+      await screen.findByText("Insufficient permissions to record disposition")
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Disposition: Accepted/)).not.toBeInTheDocument();
+    expect(screen.getByText("Missing attribution")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Accept Finding" })
+    ).not.toBeDisabled();
+  });
 });
