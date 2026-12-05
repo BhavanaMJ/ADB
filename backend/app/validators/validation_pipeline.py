@@ -43,6 +43,7 @@ class ValidationPipeline:
         project_id: str = "standalone",
         dataset_name: str = "dataset",
         extra_field_policy: ExtraFieldPolicy = ExtraFieldPolicy.PRESERVE_INFO,
+        taxonomy: dict[str, Any] | None = None,
     ) -> ValidationReport:
         """Execute schema and quality validation and return a ValidationReport."""
         schema = schema_registry.load_schema(schema_id, version=schema_version)
@@ -51,6 +52,7 @@ class ValidationPipeline:
             schema,
             records,
             extra_field_policy=extra_field_policy,
+            taxonomy=taxonomy,
         )
         dict_records = [r for r in records if isinstance(r, dict)]
         quality_findings, provenance_summary = self._quality_validator.validate(

@@ -18,6 +18,7 @@ from app.exporting._immutable import (
     save_immutable_bytes,
     write_bytes_atomic,
 )
+from app.exporting.csv_exporter import CsvExporter
 from app.exporting.dataset_card_generator import DatasetCardGenerator
 from app.exporting.exceptions import ExportConflictError, ExportEngineError
 from app.exporting.huggingface_exporter import HuggingFaceExporter
@@ -217,12 +218,14 @@ class ExportService:
         *,
         jsonl_exporter: JsonlExporter | None = None,
         parquet_exporter: ParquetExporter | None = None,
+        csv_exporter: CsvExporter | None = None,
         hf_exporter: HuggingFaceExporter | None = None,
         card_generator: DatasetCardGenerator | None = None,
         review_generator: ReviewPackageGenerator | None = None,
     ) -> None:
         self._jsonl = jsonl_exporter or JsonlExporter()
         self._parquet = parquet_exporter or ParquetExporter()
+        self._csv = csv_exporter or CsvExporter()
         self._hf = hf_exporter or HuggingFaceExporter(jsonl_exporter=self._jsonl)
         self._cards = card_generator or DatasetCardGenerator()
         self._review = review_generator or ReviewPackageGenerator()
@@ -522,6 +525,7 @@ class ExportService:
         requested_formats = formats or [
             ExportFormat.JSONL,
             ExportFormat.PARQUET,
+            ExportFormat.CSV,
             ExportFormat.HUGGINGFACE,
         ]
         prefix = workflow_artifact_prefix(workflow_id)
@@ -670,6 +674,26 @@ class ExportService:
                 )
                 exported_files.extend(parquet_files)
 
+            if ExportFormat.CSV in requested_formats:
+                self._verify_lease_health_and_ownership(
+                    renewer=renewer,
+                    storage=storage,
+                    project_slug=project_slug,
+                    res_rel=reservation_rel,
+                    lock_rel=lock_rel,
+                    owner_token=owner_token,
+                )
+                csv_files = self._csv.export_with_splits(
+                    storage=storage,
+                    project_slug=project_slug,
+                    full_records=records,
+                    schema=schema,
+                    splits=splits,
+                    base_dir=f"{version_dir}/csv",
+                    created_paths=created_paths,
+                )
+                exported_files.extend(csv_files)
+
             if ExportFormat.HUGGINGFACE in requested_formats:
                 self._verify_lease_health_and_ownership(
                     renewer=renewer,
@@ -720,6 +744,8 @@ class ExportService:
                 split_counts=split_counts,
                 encoding_metadata={
                     "content_digest": content_digest,
+                    "csv_encoding": "utf-8",
+                    "csv_formula_injection_protected": ExportFormat.CSV in requested_formats,
                     "parquet_nested_encoding": (
                         "Native Arrow list/struct for typed nested schemas; canonical JSON "
                         "string with adb_json_fields Arrow schema metadata for arbitrary objects."

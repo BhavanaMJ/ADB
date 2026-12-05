@@ -1,11 +1,16 @@
 """Deterministic text dataset intelligence analyzer (reuses DuplicateDetector)."""
 
 import re
+import unicodedata
 from collections import Counter
 from typing import Any
 
 from app.database.models.dataset_spec import DatasetSpecification
-from app.intelligence.models import IntelligenceFinding, TextIntelligenceSummary
+from app.intelligence.models import (
+    IntelligenceFinding,
+    ScriptDiagnostics,
+    TextIntelligenceSummary,
+)
 from app.validators.duplicate_detector import DuplicateDetector
 from app.validators.models import DeduplicationConfig
 
@@ -78,6 +83,94 @@ def detect_text_and_label_fields(
                     text_fields.append(k)
 
     return text_fields, label_field
+
+
+def _extract_declared_languages(spec: DatasetSpecification | None) -> list[str]:
+    if spec is None or not isinstance(spec.language_requirements, dict):
+        return []
+    langs: list[str] = []
+    req = spec.language_requirements
+    primary = req.get("primary_language")
+    if isinstance(primary, str) and primary.strip():
+        langs.append(primary.strip())
+    for key in ("languages", "secondary_languages"):
+        raw = req.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                val = str(item).strip()
+                if val and val not in langs:
+                    langs.append(val)
+    return langs
+
+
+def _compute_script_diagnostics(
+    records: list[dict[str, Any]],
+    text_fields: list[str],
+    spec: DatasetSpecification | None,
+) -> ScriptDiagnostics:
+    """Measure Kannada (U+0C80-U+0CFF) and Latin Unicode script composition."""
+    kannada_chars = 0
+    latin_chars = 0
+    other_alpha_chars = 0
+    rec_kannada = 0
+    rec_latin = 0
+    rec_mixed = 0
+    rec_neither = 0
+
+    for r in records:
+        parts = [
+            str(r.get(tf) or "")
+            for tf in text_fields
+            if isinstance(r.get(tf), str) and str(r.get(tf)).strip()
+        ]
+        combined = " ".join(parts)
+        rk = 0
+        rl = 0
+        for ch in combined:
+            cp = ord(ch)
+            if 0x0C80 <= cp <= 0x0CFF:
+                rk += 1
+            elif ch.isalpha():
+                if "LATIN" in unicodedata.name(ch, ""):
+                    rl += 1
+                else:
+                    other_alpha_chars += 1
+        kannada_chars += rk
+        latin_chars += rl
+        if rk > 0:
+            rec_kannada += 1
+        if rl > 0:
+            rec_latin += 1
+        if rk > 0 and rl > 0:
+            rec_mixed += 1
+        if rk == 0 and rl == 0:
+            rec_neither += 1
+
+    total_script = kannada_chars + latin_chars + other_alpha_chars
+    return ScriptDiagnostics(
+        total_script_chars=total_script,
+        kannada_char_count=kannada_chars,
+        latin_char_count=latin_chars,
+        other_alpha_char_count=other_alpha_chars,
+        kannada_char_ratio=round(kannada_chars / total_script, 4) if total_script > 0 else 0.0,
+        latin_char_ratio=round(latin_chars / total_script, 4) if total_script > 0 else 0.0,
+        records_with_kannada=rec_kannada,
+        records_with_latin=rec_latin,
+        records_mixed_kannada_latin=rec_mixed,
+        records_without_kannada_or_latin=rec_neither,
+        declared_languages=_extract_declared_languages(spec),
+        checks_performed=[
+            "unicode_kannada_block_U+0C80_U+0CFF",
+            "unicode_latin_script_detection",
+        ],
+        checks_not_performed=[
+            "language_identification",
+            "transliterated_kannada_detection",
+            "factual_correctness",
+            "semantic_quality",
+            "native_speaker_accuracy",
+        ],
+    )
 
 
 class TextIntelligenceAnalyzer:
@@ -335,6 +428,55 @@ class TextIntelligenceAnalyzer:
                 )
             )
 
+        script_diag = _compute_script_diagnostics(records, text_fields, spec)
+        if records:
+            findings.append(
+                IntelligenceFinding(
+                    finding_id="text_script_diagnostics",
+                    category="script_composition",
+                    severity="info",
+                    title="Unicode script composition measured (Kannada/Latin)",
+                    description=(
+                        f"Measured {script_diag.kannada_char_count} Kannada (U+0C80-U+0CFF) "
+                        f"and {script_diag.latin_char_count} Latin characters across "
+                        f"{len(records)} record(s). Script counts do not verify language "
+                        "identity, transliteration, semantic quality, or native-speaker accuracy."
+                    ),
+                    evidence=script_diag.model_dump(),
+                    affected_count=len(records),
+                    recommended_action=(
+                        "Use native-speaker and domain review to verify multilingual fluency, "
+                        "transliteration, and factual accuracy."
+                    ),
+                    measurement_type="measured",
+                )
+            )
+            decl_lower = {lang.lower() for lang in script_diag.declared_languages}
+            if (
+                any(k in decl_lower for k in ("kn", "kan", "kannada", "kn-en", "kannada-english"))
+                and script_diag.records_with_kannada == 0
+            ):
+                findings.append(
+                    IntelligenceFinding(
+                        finding_id="text_declared_kannada_script_absent",
+                        category="script_composition",
+                        severity="warning",
+                        title="No Kannada Unicode script detected for declared Kannada requirement",
+                        description=(
+                            "Language requirements reference Kannada, but 0 records contain "
+                            "Kannada Unicode characters (U+0C80-U+0CFF). Transliterated Kannada "
+                            "cannot be reliably identified via script detection alone."
+                        ),
+                        evidence=script_diag.model_dump(),
+                        affected_count=len(records),
+                        recommended_action=(
+                            "Verify with a native speaker whether Kannada script or Romanized "
+                            "transliteration is intended."
+                        ),
+                        measurement_type="measured",
+                    )
+                )
+
         summary = TextIntelligenceSummary(
             record_count=len(records),
             text_fields=text_fields,
@@ -357,5 +499,6 @@ class TextIntelligenceAnalyzer:
             avg_char_length=round(sum(char_lengths) / len(char_lengths), 2)
             if char_lengths
             else None,
+            script_diagnostics=script_diag,
         )
         return summary, findings, duplicate_summary

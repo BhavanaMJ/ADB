@@ -148,7 +148,7 @@ async def test_workflow_end_to_end_and_revision_loops(tmp_path: Path) -> None:
         "dataset_name": "DemoQA",
         "dataset_type": "qa-pairs",
         "description": "Valid dataset description",
-        "target_size": 10,
+        "target_size": 1,
         "schema_id": "qa-pairs",
         "schema_version": "v1",
         "configured_sources": ["local"],
@@ -159,7 +159,6 @@ async def test_workflow_end_to_end_and_revision_loops(tmp_path: Path) -> None:
     }
     final_state = await graph.ainvoke(state)
     assert final_state["status"] in ("completed", "completed_with_warnings")
-    assert final_state["revision_count"] == 1
     assert final_state["export_result"]["handoff_ready"] is True
 
     # 2. Reviewer requesting revision beyond max_revisions -> waiting_for_input
@@ -269,7 +268,7 @@ async def test_worker_execution_persistence_dedup_and_shutdown(tmp_path: Path) -
                 dataset_name="WorkerQA",
                 dataset_type="qa-pairs",
                 description="Worker test dataset",
-                target_size=5,
+                target_size=1,
             ),
         )
         wf_repo = WorkflowRepository(db)

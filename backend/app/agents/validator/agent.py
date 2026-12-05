@@ -28,6 +28,7 @@ class ValidatorInput(BaseModel):
     project_slug: str | None = None
     dataset_name: str = "dataset"
     extra_field_policy: ExtraFieldPolicy = ExtraFieldPolicy.PRESERVE_INFO
+    taxonomy: dict[str, Any] | None = None
 
 
 class RecordValidationFinding(BaseModel):
@@ -102,6 +103,7 @@ class ValidatorAgent(BaseAgent[ValidatorOutput]):
             project_id=data.project_id,
             dataset_name=data.dataset_name,
             extra_field_policy=data.extra_field_policy,
+            taxonomy=data.taxonomy,
         )
 
         report_paths: dict[str, str] = {}

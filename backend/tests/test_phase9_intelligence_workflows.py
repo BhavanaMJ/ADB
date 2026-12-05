@@ -214,7 +214,7 @@ def test_automatic_analysis_with_regeneration_disabled_by_default(tmp_path: Path
     )
     ctx, _, _ = _make_context(tmp_path / "auto_off", provider=stub)
     graph = build_dataset_workflow_graph(context=ctx)
-    state = _base_state(enable_targeted_regeneration=False)
+    state = _base_state(enable_targeted_regeneration=False, target_size=2)
 
     with patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen:
         out = asyncio.run(graph.ainvoke(state))  # type: ignore[arg-type]
@@ -284,7 +284,11 @@ def test_opt_in_targeted_regeneration_revalidates_preserves_and_bounds_attempts(
     )
     ctx, _, _ = _make_context(tmp_path / "opt_in", provider=stub)
     graph = build_dataset_workflow_graph(context=ctx)
-    state = _base_state(enable_targeted_regeneration=True, max_regeneration_attempts=2)
+    state = _base_state(
+        enable_targeted_regeneration=True,
+        target_size=1,
+        max_regeneration_attempts=2,
+    )
 
     out = asyncio.run(graph.ainvoke(state))  # type: ignore[arg-type]
     assert out["status"] in ("completed", "completed_with_warnings")
@@ -517,7 +521,11 @@ def test_crash_safe_regeneration_reservation_and_recovery_reconciliation(
         ckpt.parent.mkdir(parents=True, exist_ok=True)
         async with AsyncSqliteSaver.from_conn_string(str(ckpt)) as saver:
             graph = build_dataset_workflow_graph(context=ctx, checkpointer=saver)
-            state = _base_state(enable_targeted_regeneration=True, max_regeneration_attempts=2)
+            state = _base_state(
+        enable_targeted_regeneration=True,
+        target_size=1,
+        max_regeneration_attempts=2,
+    )
             cfg: dict[str, Any] = {"configurable": {"thread_id": state["workflow_run_id"]}}
             # Interrupt right before targeted_regeneration runs
             await graph.ainvoke(
@@ -586,7 +594,11 @@ def test_crash_safe_regeneration_reservation_and_recovery_reconciliation(
         ckpt.parent.mkdir(parents=True, exist_ok=True)
         async with AsyncSqliteSaver.from_conn_string(str(ckpt)) as saver:
             graph = build_dataset_workflow_graph(context=ctx, checkpointer=saver)
-            state = _base_state(enable_targeted_regeneration=True, max_regeneration_attempts=2)
+            state = _base_state(
+        enable_targeted_regeneration=True,
+        target_size=1,
+        max_regeneration_attempts=2,
+    )
             cfg: dict[str, Any] = {"configurable": {"thread_id": state["workflow_run_id"]}}
             await graph.ainvoke(
                 state,  # type: ignore[arg-type]

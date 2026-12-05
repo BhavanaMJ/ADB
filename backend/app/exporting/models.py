@@ -11,6 +11,7 @@ class ExportFormat(str, Enum):
 
     JSONL = "jsonl"
     PARQUET = "parquet"
+    CSV = "csv"
     HUGGINGFACE = "huggingface"
 
 

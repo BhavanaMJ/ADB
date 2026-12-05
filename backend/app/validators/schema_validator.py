@@ -69,6 +69,7 @@ class SchemaValidator:
         "SCHEMA_FIELD_TYPE",
         "SCHEMA_MIN_LENGTH",
         "SCHEMA_ALLOWED_VALUES",
+        "SCHEMA_TAXONOMY_LABEL",
         "SCHEMA_NESTED_CONSTRAINT",
         "SCHEMA_EXTRA_FIELDS",
     )
@@ -223,12 +224,46 @@ class SchemaValidator:
                     invalid_indices=invalid_indices,
                 )
 
+    def _resolve_taxonomy_constraint(
+        self,
+        schema: DatasetSchemaDefinition,
+        taxonomy: dict[str, Any] | None,
+    ) -> tuple[str | None, list[str], bool]:
+        """Resolve (label_field, allowed_labels, has_declared_labels) from spec taxonomy."""
+        if not isinstance(taxonomy, dict) or not taxonomy:
+            return None, [], False
+        labels: list[str] = []
+        for key in ("classes", "intents", "labels", "categories"):
+            val = taxonomy.get(key)
+            if isinstance(val, list):
+                labels = [str(v).strip() for v in val if str(v).strip()]
+                if labels:
+                    break
+        if not labels:
+            dist = taxonomy.get("target_distribution")
+            if isinstance(dist, dict):
+                labels = [str(k).strip() for k in dist if str(k).strip()]
+        if not labels:
+            return None, [], False
+
+        for key in ("label_field", "category_field"):
+            raw_field = taxonomy.get(key)
+            if isinstance(raw_field, str) and raw_field.strip():
+                return raw_field.strip(), labels, True
+
+        candidates = ("label", "intent", "category", "class", "topic", "target", "segment")
+        for field in schema.fields:
+            if field.name in candidates:
+                return field.name, labels, True
+        return None, labels, True
+
     def validate(
         self,
         schema: DatasetSchemaDefinition,
         records: list[Any],
         *,
         extra_field_policy: ExtraFieldPolicy = ExtraFieldPolicy.PRESERVE_INFO,
+        taxonomy: dict[str, Any] | None = None,
     ) -> tuple[list[ValidationFinding], set[int]]:
         """Validate all records against schema, returning findings and invalid record indices."""
         findings: list[ValidationFinding] = []
@@ -248,6 +283,24 @@ class SchemaValidator:
 
         declared_fields: dict[str, SchemaFieldSpec] = {spec.name: spec for spec in schema.fields}
         seen_ids: dict[str, int] = {}
+        tax_field, tax_labels, has_tax_labels = self._resolve_taxonomy_constraint(schema, taxonomy)
+        tax_label_set = set(tax_labels)
+        if has_tax_labels and tax_field is None:
+            findings.append(
+                ValidationFinding(
+                    rule_id="SCHEMA_TAXONOMY_LABEL",
+                    severity=FindingSeverity.ERROR,
+                    message=(
+                        "Specification taxonomy declares labels but no label/category field "
+                        "could be resolved from taxonomy or schema."
+                    ),
+                    recommended_correction=(
+                        "Specify taxonomy.label_field or use a schema with a label/category field."
+                    ),
+                    blocking=True,
+                )
+            )
+            return findings, set(range(len(records)))
 
         for idx, record in enumerate(records):
             if not isinstance(record, dict):
@@ -359,6 +412,28 @@ class SchemaValidator:
                     findings=findings,
                     invalid_indices=invalid_indices,
                 )
+
+            if has_tax_labels and tax_field is not None:
+                raw_tax_val = record.get(tax_field)
+                norm_tax_val = str(raw_tax_val).strip() if raw_tax_val is not None else ""
+                if not norm_tax_val or norm_tax_val not in tax_label_set:
+                    invalid_indices.add(idx)
+                    findings.append(
+                        ValidationFinding(
+                            rule_id="SCHEMA_TAXONOMY_LABEL",
+                            severity=FindingSeverity.ERROR,
+                            record_id=rec_id,
+                            field=tax_field,
+                            message=(
+                                f"Field {tax_field!r} value {raw_tax_val!r} is not in "
+                                f"specification taxonomy labels {tax_labels}."
+                            ),
+                            recommended_correction=(
+                                f"Set {tax_field!r} to one of {tax_labels}."
+                            ),
+                            blocking=True,
+                        )
+                    )
 
             extra_keys = sorted(k for k in record if k not in declared_fields)
             if extra_keys:

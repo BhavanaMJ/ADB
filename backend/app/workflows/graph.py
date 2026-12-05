@@ -1,6 +1,7 @@
 """LangGraph multi-agent workflow orchestration for ADB."""
 
 import json
+import math
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -47,7 +48,7 @@ from app.storage import (
     FileNotFoundStorageError,
     workflow_artifact_prefix,
 )
-from app.validators import DeduplicationConfig
+from app.validators import DeduplicationConfig, DuplicateDetector, SchemaValidator
 from app.workflows.state import WorkflowGraphState
 
 AgentCallback = Callable[[AgentResult[Any], int, int], None]
@@ -398,51 +399,176 @@ def build_dataset_workflow_graph(
             feedback.append("Address reviewer findings from previous pass.")
 
         rev = state.get("revision_count", 0)
-        res = await _run_with_retry(
-            synthesizer,
-            SynthesizerInput(
-                dataset_name=state["dataset_name"],
-                dataset_type=state["dataset_type"],
-                description=state.get("description") or "Dataset synthesis",
-                schema_id=state.get("schema_id") or state["dataset_type"],
-                schema_version=state.get("schema_version", "v1"),
-                batch_size=state.get("batch_size", 5),
-                batch_id=f"batch-rev-{rev}",
-                revision_feedback=feedback,
-                acquired_examples=list(state.get("acquired_sources") or []),
-            ),
-            3,
-            state.get("max_retries", 1),
+        configured_batch_size = max(1, min(50, int(state.get("batch_size") or 5)))
+        raw_target = state.get("target_size")
+        target_size = (
+            int(raw_target)
+            if isinstance(raw_target, int) and raw_target > 0
+            else configured_batch_size
         )
-        warnings = list(state.get("warnings") or []) + res.warnings
-        errors = list(state.get("errors") or []) + res.errors
+        min_batches = math.ceil(target_size / configured_batch_size)
+        max_iterations = min(100, max(min_batches * 3, min_batches + 2))
 
-        if res.status == AgentExecutionStatus.FAILED or res.output is None:
-            return {
-                "status": "failed",
-                "current_stage": AgentName.SYNTHESIZER.value,
-                "warnings": warnings,
-                "errors": errors,
-                "transitions": _record_transition(
-                    state, AgentName.SYNTHESIZER.value, "failed", "synthesizer_failed"
-                ),
-            }
+        schema_id = state.get("schema_id") or state["dataset_type"]
+        schema_version = state.get("schema_version", "v1")
+        active_schema: DatasetSchemaDefinition | None = None
+        if context.schema_registry is not None:
+            try:
+                active_schema = context.schema_registry.load_schema(
+                    schema_id, version=schema_version
+                )
+            except Exception:
+                active_schema = None
 
-        if context.storage_service is not None:
-            import json
+        schema_validator = SchemaValidator()
+        dedup_detector = DuplicateDetector()
+        settings = get_settings()
+        dedup_cfg = DeduplicationConfig(
+            enabled=settings.deduplication_enabled,
+            near_duplicate_enabled=settings.near_duplicate_enabled,
+            near_duplicate_threshold=settings.near_duplicate_threshold,
+        )
 
-            prefix = workflow_artifact_prefix(state.get("workflow_run_id"))
-            context.storage_service.save_file(
-                state["project_slug"],
-                f"{prefix}03_generation/batches/{res.output.batch_id}.json",
-                json.dumps(res.output.records, indent=2),
+        accumulated: list[dict[str, Any]] = []
+        warnings = list(state.get("warnings") or [])
+        errors = list(state.get("errors") or [])
+        prefix = workflow_artifact_prefix(state.get("workflow_run_id"))
+        storage = context.storage_service
+        slug = state.get("project_slug")
+        zero_progress_streak = 0
+        batches_executed = 0
+        last_failed = False
+
+        for batch_idx in range(max_iterations):
+            if _is_cancelled(state, check_cancel):
+                return {
+                    "status": "cancelled",
+                    "current_stage": AgentName.SYNTHESIZER.value,
+                    "candidate_records": accumulated,
+                    "warnings": warnings,
+                    "errors": errors,
+                }
+
+            remaining = target_size - len(accumulated)
+            if remaining <= 0:
+                break
+
+            req_batch_size = min(configured_batch_size, remaining)
+            batch_id = f"batch-rev-{rev}-b{batch_idx}"
+            batch_rel_path = f"{prefix}03_generation/batches/{batch_id}.json"
+
+            batch_records: list[dict[str, Any]] | None = None
+            if storage is not None and slug:
+                try:
+                    raw_cached = storage.read_file(slug, batch_rel_path)
+                    parsed_cached = json.loads(raw_cached.decode("utf-8"))
+                    if isinstance(parsed_cached, list):
+                        batch_records = [r for r in parsed_cached if isinstance(r, dict)]
+                except FileNotFoundStorageError:
+                    batch_records = None
+                except Exception:
+                    batch_records = None
+
+            if batch_records is None:
+                res = await _run_with_retry(
+                    synthesizer,
+                    SynthesizerInput(
+                        dataset_name=state["dataset_name"],
+                        dataset_type=state["dataset_type"],
+                        description=state.get("description") or "Dataset synthesis",
+                        schema_id=schema_id,
+                        schema_version=schema_version,
+                        batch_size=req_batch_size,
+                        batch_id=batch_id,
+                        revision_feedback=feedback,
+                        acquired_examples=list(state.get("acquired_sources") or []),
+                    ),
+                    3,
+                    state.get("max_retries", 1),
+                )
+                warnings.extend(res.warnings)
+                errors.extend(res.errors)
+
+                if res.status == AgentExecutionStatus.FAILED or res.output is None:
+                    last_failed = True
+                    if not accumulated:
+                        return {
+                            "status": "failed",
+                            "current_stage": AgentName.SYNTHESIZER.value,
+                            "warnings": warnings,
+                            "errors": errors,
+                            "transitions": _record_transition(
+                                state, AgentName.SYNTHESIZER.value, "failed", "synthesizer_failed"
+                            ),
+                        }
+                    break
+
+                batch_records = list(res.output.records)
+                if storage is not None and slug:
+                    storage.save_file(
+                        slug,
+                        batch_rel_path,
+                        json.dumps(batch_records, indent=2),
+                        overwrite=True,
+                    )
+
+            batches_executed += 1
+
+            # Filter out schema/taxonomy-invalid records so they do not count toward target_size
+            valid_batch: list[dict[str, Any]]
+            if active_schema is not None and batch_records:
+                _, invalid_indices = schema_validator.validate(
+                    active_schema,
+                    batch_records,
+                    taxonomy=state.get("spec_taxonomy") or None,
+                )
+                valid_batch = [
+                    r for idx, r in enumerate(batch_records) if idx not in invalid_indices
+                ]
+            else:
+                valid_batch = list(batch_records)
+
+            # Deduplicate against already accumulated records
+            added_this_batch = 0
+            if valid_batch:
+                combined_dedup = dedup_detector.run(accumulated + valid_batch, config=dedup_cfg)
+                unique_combined = combined_dedup.accepted_records
+                # unique_combined preserves order; new items are those beyond len(accumulated)
+                # (when accumulated itself was already deduplicated)
+                new_unique = unique_combined[len(accumulated) :]
+                if new_unique:
+                    to_add = new_unique[:remaining]
+                    accumulated.extend(to_add)
+                    added_this_batch = len(to_add)
+
+            if added_this_batch == 0:
+                zero_progress_streak += 1
+                if zero_progress_streak >= 3:
+                    break
+            else:
+                zero_progress_streak = 0
+
+        if len(accumulated) < target_size:
+            reason = (
+                "provider/budget failure" if last_failed else "insufficient valid unique records"
+            )
+            warnings.append(
+                f"Target size shortfall: accepted {len(accumulated)} of requested {target_size} "
+                f"records after {batches_executed} batch(es) ({reason})."
+            )
+
+        if storage is not None and slug:
+            storage.save_file(
+                slug,
+                f"{prefix}03_generation/batches/accumulated-rev-{rev}.json",
+                json.dumps(accumulated, indent=2),
                 overwrite=True,
             )
 
         return {
             "status": "running",
             "current_stage": AgentName.SYNTHESIZER.value,
-            "candidate_records": res.output.records,
+            "candidate_records": accumulated,
             "warnings": warnings,
             "errors": errors,
             "transitions": _record_transition(
@@ -519,6 +645,7 @@ def build_dataset_workflow_graph(
                 project_id=state.get("project_id", "standalone"),
                 project_slug=state.get("project_slug"),
                 dataset_name=state.get("dataset_name", "dataset"),
+                taxonomy=state.get("spec_taxonomy") or None,
             ),
             5,
             0,

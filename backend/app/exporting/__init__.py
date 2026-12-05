@@ -1,5 +1,6 @@
 """Dataset card, multi-format export, and ChatGPT review package engine."""
 
+from app.exporting.csv_exporter import CsvExporter
 from app.exporting.dataset_card_generator import DatasetCardGenerator
 from app.exporting.exceptions import (
     ExportConflictError,
@@ -28,6 +29,7 @@ from app.exporting.review_package_generator import ReviewPackageGenerator, safe_
 __all__ = [
     "ChatGPTReviewFinding",
     "ChatGPTReviewResult",
+    "CsvExporter",
     "DatasetCardGenerator",
     "ExportConflictError",
     "ExportEngineError",

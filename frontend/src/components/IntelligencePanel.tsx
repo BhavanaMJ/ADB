@@ -297,6 +297,19 @@ export function IntelligencePanel({
                 {activeReport.text_summary.near_duplicate_count} · Repeated Templates:{" "}
                 {activeReport.text_summary.repeated_template_count}
               </div>
+              {activeReport.text_summary.script_diagnostics && (
+                <div className="text-[11px] text-slate-400">
+                  Unicode Scripts — Kannada (U+0C80–U+0CFF):{" "}
+                  {activeReport.text_summary.script_diagnostics.records_with_kannada}{" "}
+                  rec(s) ({Math.round(activeReport.text_summary.script_diagnostics.kannada_char_ratio * 100)}
+                  %) · Latin:{" "}
+                  {activeReport.text_summary.script_diagnostics.records_with_latin}{" "}
+                  rec(s) ({Math.round(activeReport.text_summary.script_diagnostics.latin_char_ratio * 100)}
+                  %) · Mixed:{" "}
+                  {activeReport.text_summary.script_diagnostics.records_mixed_kannada_latin}{" "}
+                  rec(s) (script counts only; not language-ID or native fluency)
+                </div>
+              )}
             </div>
           )}
 

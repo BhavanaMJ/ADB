@@ -170,8 +170,10 @@ class DatasetCardGenerator:
             "",
             "## 16. Known Limitations",
             (
-                "Automated structural validation and deterministic quality metrics do not prove "
-                "factual accuracy, legal clearance, or absence of semantic bias."
+                "Automated structural validation and deterministic quality metrics (schema, "
+                "taxonomy labels, duplicates, and Unicode script counts) do not prove factual "
+                "accuracy, semantic quality, transliterated-language validity, native-speaker "
+                "accuracy, legal clearance, or absence of semantic bias. Human review is required."
             ),
             "",
             "## 17. Bias and Quality Considerations",

@@ -803,6 +803,22 @@ export interface SpecDiagnosticReport {
   analyzed_at: string;
 }
 
+export interface ScriptDiagnostics {
+  total_script_chars: number;
+  kannada_char_count: number;
+  latin_char_count: number;
+  other_alpha_char_count: number;
+  kannada_char_ratio: number;
+  latin_char_ratio: number;
+  records_with_kannada: number;
+  records_with_latin: number;
+  records_mixed_kannada_latin: number;
+  records_without_kannada_or_latin: number;
+  declared_languages: string[];
+  checks_performed: string[];
+  checks_not_performed: string[];
+}
+
 export interface TextIntelligenceSummary {
   record_count: number;
   text_fields: string[];
@@ -823,6 +839,7 @@ export interface TextIntelligenceSummary {
   min_char_length: number | null;
   max_char_length: number | null;
   avg_char_length: number | null;
+  script_diagnostics?: ScriptDiagnostics | null;
 }
 
 export interface NumericColumnStats {

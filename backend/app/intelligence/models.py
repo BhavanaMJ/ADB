@@ -39,6 +39,24 @@ class SpecDiagnosticReport(BaseModel):
     analyzed_at: str
 
 
+class ScriptDiagnostics(BaseModel):
+    """Deterministic Unicode script composition diagnostics (not language-ID or fluency)."""
+
+    total_script_chars: int = Field(default=0, ge=0)
+    kannada_char_count: int = Field(default=0, ge=0)
+    latin_char_count: int = Field(default=0, ge=0)
+    other_alpha_char_count: int = Field(default=0, ge=0)
+    kannada_char_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    latin_char_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    records_with_kannada: int = Field(default=0, ge=0)
+    records_with_latin: int = Field(default=0, ge=0)
+    records_mixed_kannada_latin: int = Field(default=0, ge=0)
+    records_without_kannada_or_latin: int = Field(default=0, ge=0)
+    declared_languages: list[str] = Field(default_factory=list)
+    checks_performed: list[str] = Field(default_factory=list)
+    checks_not_performed: list[str] = Field(default_factory=list)
+
+
 class TextIntelligenceSummary(BaseModel):
     """Text dataset intelligence metrics and anomaly statistics."""
 
@@ -61,6 +79,7 @@ class TextIntelligenceSummary(BaseModel):
     min_char_length: int | None = None
     max_char_length: int | None = None
     avg_char_length: float | None = None
+    script_diagnostics: ScriptDiagnostics | None = None
 
 
 class NumericColumnStats(BaseModel):
