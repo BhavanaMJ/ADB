@@ -42,7 +42,11 @@ from app.intelligence import (
     resolve_category_field,
 )
 from app.registries import DatasetSchemaDefinition, SchemaRegistry
-from app.storage import workflow_artifact_prefix
+from app.storage import (
+    FileAlreadyExistsError,
+    FileNotFoundStorageError,
+    workflow_artifact_prefix,
+)
 from app.validators import DeduplicationConfig
 from app.workflows.state import WorkflowGraphState
 
@@ -800,28 +804,158 @@ def build_dataset_workflow_graph(
         slug = state.get("project_slug")
         storage = context.storage_service
 
-        def _read_reservation() -> dict[str, Any] | None:
-            if storage is None or not slug:
-                return None
+        def _fail_closed_response(
+            err_msg: str,
+            reason: str = "regeneration_reconciled_interrupted",
+            existing_outcome: RegenerationOutcome | None = None,
+        ) -> dict[str, Any]:
+            now_iso_local = datetime.now(timezone.utc).isoformat()
+            reconciled_outcome = existing_outcome or RegenerationOutcome(
+                regeneration_id=idempotency_key,
+                reason="Targeted regeneration failed closed without invoking synthesizer",
+                target_categories=target_cats,
+                max_attempts=1,
+                attempts_executed=1,
+                existing_accepted_preserved=len(existing_records),
+                newly_accepted_count=0,
+                total_rejected_count=0,
+                resulting_record_count=len(existing_records),
+                status="failed",
+                attempts=[
+                    RegenerationAttemptRecord(
+                        attempt=1,
+                        target_categories=target_cats,
+                        generated_count=0,
+                        validated_accepted_count=0,
+                        rejected_count=0,
+                        status="failed",
+                        error=err_msg,
+                    )
+                ],
+                executed_at=now_iso_local,
+            )
+            if not any(
+                o.get("regeneration_id") == reconciled_outcome.regeneration_id for o in outcomes
+            ):
+                outcomes.append(reconciled_outcome.model_dump())
+            warnings.append(err_msg)
+            return {
+                "status": "running",
+                "current_stage": "targeted_regeneration",
+                "regeneration_attempts": attempt_number,
+                "regeneration_outcomes": outcomes,
+                "intelligence_status": "regeneration_interrupted",
+                "warnings": warnings,
+                "errors": errors,
+                "transitions": _record_transition(
+                    state,
+                    "targeted_regeneration",
+                    AgentName.REVIEWER.value,
+                    reason,
+                ),
+            }
+
+        if storage is None or not isinstance(slug, str) or not slug.strip():
+            return _fail_closed_response(
+                "Durable reservation storage or project slug is unavailable; "
+                "failing closed without invoking synthesizer.",
+                reason="regeneration_reservation_unavailable",
+            )
+
+        assert storage is not None
+        assert isinstance(slug, str)
+
+        def _read_reservation() -> tuple[dict[str, Any] | None, str | None]:
             try:
                 raw_bytes = storage.read_file(slug, reservation_rel_path)
-                data = json.loads(raw_bytes.decode("utf-8"))
-                return data if isinstance(data, dict) else None
-            except Exception:
-                return None
+            except FileNotFoundStorageError:
+                return None, None
+            except Exception as exc:
+                return (
+                    None,
+                    f"Failed to read regeneration reservation ({type(exc).__name__}: {exc}); "
+                    "failing closed without overwriting or invoking synthesizer.",
+                )
 
-        def _write_reservation(payload: dict[str, Any]) -> None:
-            if storage is None or not slug:
-                return
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                return (
+                    None,
+                    f"Corrupted regeneration reservation JSON ({type(exc).__name__}: {exc}); "
+                    "failing closed without overwriting or invoking synthesizer.",
+                )
+
+            if not isinstance(data, dict):
+                return (
+                    None,
+                    "Invalid regeneration reservation structure (expected JSON object); "
+                    "failing closed without overwriting or invoking synthesizer.",
+                )
+
+            res_key = data.get("idempotency_key")
+            if not isinstance(res_key, str) or res_key != idempotency_key:
+                return (
+                    None,
+                    "Regeneration reservation idempotency key missing or mismatched; "
+                    "failing closed without overwriting or invoking synthesizer.",
+                )
+
+            res_status = data.get("status")
+            if res_status not in ("pending", "running", "completed", "failed"):
+                return (
+                    None,
+                    f"Invalid regeneration reservation status {res_status!r}; "
+                    "failing closed without overwriting or invoking synthesizer.",
+                )
+
+            raw_outcome = data.get("outcome")
+            if res_status == "completed":
+                if not isinstance(raw_outcome, dict):
+                    return (
+                        None,
+                        "Completed regeneration reservation is missing outcome payload; "
+                        "failing closed without overwriting or invoking synthesizer.",
+                    )
+                try:
+                    RegenerationOutcome.model_validate(raw_outcome)
+                except Exception as exc:
+                    return (
+                        None,
+                        f"Completed regeneration reservation has invalid outcome ({exc}); "
+                        "failing closed without overwriting or invoking synthesizer.",
+                    )
+            elif raw_outcome is not None:
+                if not isinstance(raw_outcome, dict):
+                    return (
+                        None,
+                        "Regeneration reservation has invalid outcome structure; "
+                        "failing closed without overwriting or invoking synthesizer.",
+                    )
+                try:
+                    RegenerationOutcome.model_validate(raw_outcome)
+                except Exception as exc:
+                    return (
+                        None,
+                        f"Regeneration reservation has invalid outcome ({exc}); "
+                        "failing closed without overwriting or invoking synthesizer.",
+                    )
+
+            return data, None
+
+        def _write_reservation(payload: dict[str, Any], *, overwrite: bool = True) -> None:
             storage.save_file(
                 slug,
                 reservation_rel_path,
                 json.dumps(payload, indent=2),
-                overwrite=True,
+                overwrite=overwrite,
             )
 
-        existing_res = _read_reservation()
-        if existing_res is not None and existing_res.get("idempotency_key") == idempotency_key:
+        existing_res, read_error = _read_reservation()
+        if read_error is not None:
+            return _fail_closed_response(read_error)
+
+        if existing_res is not None:
             res_status = existing_res.get("status")
             if res_status == "completed" and isinstance(existing_res.get("outcome"), dict):
                 saved_outcome = RegenerationOutcome.model_validate(existing_res["outcome"])
@@ -830,12 +964,7 @@ def build_dataset_workflow_graph(
                 ):
                     outcomes.append(saved_outcome.model_dump())
                 rec_path = existing_res.get("resulting_records_path")
-                if (
-                    saved_outcome.newly_accepted_count > 0
-                    and isinstance(rec_path, str)
-                    and storage is not None
-                    and slug
-                ):
+                if saved_outcome.newly_accepted_count > 0 and isinstance(rec_path, str):
                     try:
                         raw_jsonl = storage.read_file(slug, rec_path).decode("utf-8")
                     except Exception:
@@ -884,66 +1013,36 @@ def build_dataset_workflow_graph(
                 "Interrupted regeneration attempt detected during recovery; failing closed "
                 "without re-invoking synthesizer because provider idempotency is not guaranteed."
             )
-            reconciled_outcome = (
+            existing_outcome_obj = (
                 RegenerationOutcome.model_validate(existing_res["outcome"])
                 if isinstance(existing_res.get("outcome"), dict)
-                else RegenerationOutcome(
-                    regeneration_id=idempotency_key,
-                    reason="Interrupted regeneration recovery reconciliation",
-                    target_categories=target_cats,
-                    max_attempts=1,
-                    attempts_executed=1,
-                    existing_accepted_preserved=len(existing_records),
-                    newly_accepted_count=0,
-                    total_rejected_count=0,
-                    resulting_record_count=len(existing_records),
-                    status="failed",
-                    attempts=[
-                        RegenerationAttemptRecord(
-                            attempt=1,
-                            target_categories=target_cats,
-                            generated_count=0,
-                            validated_accepted_count=0,
-                            rejected_count=0,
-                            status="failed",
-                            error=err_msg,
-                        )
-                    ],
-                    executed_at=now_iso,
-                )
+                else None
+            )
+            resp = _fail_closed_response(
+                err_msg,
+                reason="regeneration_reconciled_interrupted",
+                existing_outcome=existing_outcome_obj,
             )
             if res_status in ("pending", "running"):
-                _write_reservation(
-                    {
-                        **existing_res,
-                        "status": "failed",
-                        "updated_at": now_iso,
-                        "error": err_msg,
-                        "outcome": reconciled_outcome.model_dump(),
-                    }
-                )
-            if not any(
-                o.get("regeneration_id") == reconciled_outcome.regeneration_id for o in outcomes
-            ):
-                outcomes.append(reconciled_outcome.model_dump())
-            warnings.append(err_msg)
-            return {
-                "status": "running",
-                "current_stage": "targeted_regeneration",
-                "regeneration_attempts": attempt_number,
-                "regeneration_outcomes": outcomes,
-                "intelligence_status": "regeneration_interrupted",
-                "warnings": warnings,
-                "errors": errors,
-                "transitions": _record_transition(
-                    state,
-                    "targeted_regeneration",
-                    AgentName.REVIEWER.value,
-                    "regeneration_reconciled_interrupted",
-                ),
-            }
+                try:
+                    _write_reservation(
+                        {
+                            **existing_res,
+                            "status": "failed",
+                            "updated_at": now_iso,
+                            "error": err_msg,
+                            "outcome": resp["regeneration_outcomes"][-1],
+                        },
+                        overwrite=True,
+                    )
+                except Exception as exc:
+                    warnings.append(
+                        "Failed to update interrupted reservation status "
+                        f"({type(exc).__name__}: {exc})."
+                    )
+            return resp
 
-        # Persist durable reservation BEFORE invoking synthesis
+        # Persist durable reservation BEFORE invoking synthesis (exclusive create-if-absent)
         now_iso = datetime.now(timezone.utc).isoformat()
         reservation_payload: dict[str, Any] = {
             "idempotency_key": idempotency_key,
@@ -957,10 +1056,28 @@ def build_dataset_workflow_graph(
             "outcome": None,
             "resulting_records_path": None,
         }
-        _write_reservation(reservation_payload)
+        try:
+            _write_reservation(reservation_payload, overwrite=False)
+        except FileAlreadyExistsError:
+            return _fail_closed_response(
+                "Concurrent regeneration reservation already exists; failing closed without "
+                "overwriting or invoking synthesizer."
+            )
+        except Exception as exc:
+            return _fail_closed_response(
+                "Failed to persist initial regeneration reservation "
+                f"({type(exc).__name__}: {exc}); failing closed without invoking synthesizer."
+            )
+
         reservation_payload["status"] = "running"
         reservation_payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _write_reservation(reservation_payload)
+        try:
+            _write_reservation(reservation_payload, overwrite=True)
+        except Exception as exc:
+            return _fail_closed_response(
+                f"Failed to mark regeneration reservation running ({type(exc).__name__}: {exc}); "
+                "failing closed without invoking synthesizer."
+            )
 
         final_records, outcome = await TargetedRegenerator().regenerate(
             spec=spec,

@@ -794,3 +794,251 @@ def test_shared_phase8_service_reuse_tabular_and_actionable_eligibility(
     assert tab_rep.tabular_summary is not None
     assert tab_rep.coverage_analysis.missing_categories == ["silver"]
     assert len(storage_t.list_files("phase9-proj")) >= 1
+
+
+def test_fail_closed_reservation_handling_all_error_modes(tmp_path: Path) -> None:
+    """Verify every uncertain/failing reservation state fails closed without synthesis."""
+    from app.intelligence import RegenerationAttemptRecord, RegenerationOutcome
+    from app.storage import StoragePermissionError, workflow_artifact_prefix
+
+    def _run_responses() -> list[dict[str, Any]]:
+        return [
+            {
+                "dataset_goal": "Support QA",
+                "recommended_schema_id": "qa-pairs",
+                "recommended_schema_version": "v1",
+                "task_list": ["research", "synthesize"],
+                "clarification_needed": False,
+                "clarification_questions": [],
+            },
+            {"domain_summary": "QA", "recommended_sources": [], "key_concepts": []},
+            {
+                "records": [
+                    {
+                        "record_id": "b-1",
+                        "question": "Where is my billing invoice?",
+                        "answer": "Invoices tab.",
+                        "category": "billing",
+                        "origin": "synthetic",
+                    }
+                ]
+            },
+            {"review_status": "passed", "summary": "OK", "findings": [], "recommendations": []},
+        ]
+
+    # 1. Genuinely missing reservation allows first-time attempt ONLY after durable persistence
+    stub_ok = _Phase9StubProvider(responses=_run_responses())
+    ctx_ok, storage_ok, _ = _make_context(tmp_path / "missing_ok", provider=stub_ok)
+    storage_ok.create_project_workspace("phase9-proj")
+    graph_ok = build_dataset_workflow_graph(context=ctx_ok)
+    state_ok = _base_state(enable_targeted_regeneration=True, target_size=2)
+    wf_ok = state_ok["workflow_run_id"]
+    res_path_ok = (
+        f"{workflow_artifact_prefix(wf_ok)}04_intelligence/regeneration_attempts/attempt_1.json"
+    )
+
+    async def _fake_regen_checking_reservation(
+        self: Any,
+        *,
+        spec: Any,
+        existing_records: list[dict[str, Any]],
+        request: Any,
+        context: Any,
+    ) -> tuple[list[dict[str, Any]], RegenerationOutcome]:
+        persisted = json.loads(storage_ok.read_file("phase9-proj", res_path_ok).decode("utf-8"))
+        assert persisted["status"] == "running"
+        assert persisted["idempotency_key"] == f"{wf_ok}:regen:attempt:1"
+        new_rec = {
+            "record_id": "c-1",
+            "question": "How do I cancel?",
+            "answer": "Cancel button.",
+            "category": "cancellation",
+            "origin": "synthetic",
+        }
+        out = RegenerationOutcome(
+            regeneration_id="regen-ok",
+            reason=request.reason,
+            target_categories=request.target_categories,
+            max_attempts=1,
+            attempts_executed=1,
+            existing_accepted_preserved=len(existing_records),
+            newly_accepted_count=1,
+            total_rejected_count=0,
+            resulting_record_count=len(existing_records) + 1,
+            status="succeeded",
+            attempts=[
+                RegenerationAttemptRecord(
+                    attempt=1,
+                    target_categories=request.target_categories,
+                    generated_count=1,
+                    validated_accepted_count=1,
+                    rejected_count=0,
+                    status="succeeded",
+                )
+            ],
+            executed_at="2026-12-05T00:00:00+00:00",
+        )
+        return [*existing_records, new_rec], out
+
+    with patch(
+        "app.workflows.graph.TargetedRegenerator.regenerate",
+        autospec=True,
+        side_effect=_fake_regen_checking_reservation,
+    ) as spy_regen:
+        out_ok = asyncio.run(graph_ok.ainvoke(state_ok))  # type: ignore[arg-type]
+        spy_regen.assert_called_once()
+    final_res_ok = json.loads(storage_ok.read_file("phase9-proj", res_path_ok).decode("utf-8"))
+    assert final_res_ok["status"] == "completed"
+    assert out_ok["regeneration_attempts"] == 1
+
+    # 2. Missing storage prevents synthesis
+    stub_nostore = _Phase9StubProvider(responses=_run_responses())
+    ctx_nostore, _, _ = _make_context(tmp_path / "nostore", provider=stub_nostore)
+    ctx_nostore.storage_service = None
+    graph_nostore = build_dataset_workflow_graph(context=ctx_nostore)
+    with patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen:
+        out_nostore = asyncio.run(
+            graph_nostore.ainvoke(
+                _base_state(enable_targeted_regeneration=True, target_size=2)  # type: ignore[arg-type]
+            )
+        )
+        mock_regen.assert_not_called()
+    assert out_nostore["regeneration_outcomes"][0]["status"] == "failed"
+    assert any("storage" in w.lower() for w in out_nostore["warnings"])
+
+    # 3. Missing project slug prevents synthesis
+    from app.intelligence import DatasetIntelligenceService
+
+    stub_noslug = _Phase9StubProvider(responses=_run_responses())
+    ctx_noslug, storage_noslug, _ = _make_context(tmp_path / "noslug", provider=stub_noslug)
+    storage_noslug.create_project_workspace("phase9-proj")
+    graph_noslug = build_dataset_workflow_graph(context=ctx_noslug)
+    state_noslug = _base_state(enable_targeted_regeneration=True, target_size=2)
+    state_noslug["project_slug"] = ""
+    state_noslug["curated_records"] = [
+        {
+            "record_id": "b-1",
+            "question": "Where is my billing invoice?",
+            "answer": "Invoices tab.",
+            "category": "billing",
+            "origin": "synthetic",
+        }
+    ]
+    noslug_spec = DatasetSpecification(
+        id=uuid.UUID(state_noslug["specification_id"]),
+        project_id=uuid.UUID(state_noslug["project_id"]),
+        version=1,
+        dataset_name="Support QA",
+        dataset_type="qa",
+        description="Support QA",
+        target_size=2,
+        schema_definition=state_noslug["spec_schema_definition"],
+        taxonomy=state_noslug["spec_taxonomy"],
+    )
+    noslug_rep = DatasetIntelligenceService().analyze_in_memory(
+        spec=noslug_spec,
+        records=state_noslug["curated_records"],
+        persist=False,
+    )
+    state_noslug["intelligence_report"] = noslug_rep.model_dump()
+    with patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen:
+        out_noslug = asyncio.run(
+            graph_noslug.nodes["targeted_regeneration"].ainvoke(state_noslug)  # type: ignore[arg-type]
+        )
+        mock_regen.assert_not_called()
+    assert out_noslug["intelligence_status"] == "regeneration_interrupted"
+    assert out_noslug["regeneration_outcomes"][0]["status"] == "failed"
+    assert any("project slug" in w.lower() for w in out_noslug["warnings"])
+
+    # Helper for pre-seeded reservation file scenarios (4, 5, 6)
+    def _run_with_preseeded_reservation(
+        subdir: str, raw_content: str
+    ) -> tuple[dict[str, Any], StorageService, str]:
+        stub = _Phase9StubProvider(responses=_run_responses())
+        ctx, storage, _ = _make_context(tmp_path / subdir, provider=stub)
+        storage.create_project_workspace("phase9-proj")
+        state = _base_state(enable_targeted_regeneration=True, target_size=2)
+        wf_id = state["workflow_run_id"]
+        res_path = (
+            f"{workflow_artifact_prefix(wf_id)}04_intelligence/regeneration_attempts/attempt_1.json"
+        )
+        storage.save_file("phase9-proj", res_path, raw_content, overwrite=True)
+        graph = build_dataset_workflow_graph(context=ctx)
+        with patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen:
+            out = asyncio.run(graph.ainvoke(state))  # type: ignore[arg-type]
+            mock_regen.assert_not_called()
+        assert storage.read_file("phase9-proj", res_path).decode("utf-8") == raw_content
+        assert out["regeneration_outcomes"][0]["status"] == "failed"
+        return out, storage, res_path
+
+    # 4. Corrupted reservation JSON prevents synthesis and is not overwritten
+    out_corrupt, _, _ = _run_with_preseeded_reservation("corrupt_json", "{not-valid-json")
+    assert any("corrupted" in w.lower() for w in out_corrupt["warnings"])
+
+    # 5. Invalid reservation structure prevents synthesis and is not overwritten
+    out_invalid, _, _ = _run_with_preseeded_reservation("invalid_struct", json.dumps(["bad"]))
+    assert any("invalid" in w.lower() for w in out_invalid["warnings"])
+
+    # 6. Mismatched idempotency key prevents synthesis and is not overwritten
+    mismatched_payload = json.dumps(
+        {
+            "idempotency_key": "other-workflow:regen:attempt:1",
+            "status": "completed",
+            "outcome": {"regeneration_id": "other"},
+        }
+    )
+    out_mismatch, _, _ = _run_with_preseeded_reservation("mismatch_key", mismatched_payload)
+    assert any("mismatch" in w.lower() for w in out_mismatch["warnings"])
+
+    # 7. Transient storage read failure prevents synthesis
+    stub_read_err = _Phase9StubProvider(responses=_run_responses())
+    ctx_rerr, storage_rerr, _ = _make_context(tmp_path / "read_err", provider=stub_read_err)
+    storage_rerr.create_project_workspace("phase9-proj")
+    state_rerr = _base_state(enable_targeted_regeneration=True, target_size=2)
+    orig_read = storage_rerr.read_file
+
+    def _failing_read(project_slug: str, relative_path: str) -> bytes:
+        if "regeneration_attempts/attempt_" in relative_path:
+            raise StoragePermissionError("transient read error")
+        return orig_read(project_slug, relative_path)
+
+    graph_rerr = build_dataset_workflow_graph(context=ctx_rerr)
+    with (
+        patch.object(storage_rerr, "read_file", side_effect=_failing_read),
+        patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen,
+    ):
+        out_rerr = asyncio.run(graph_rerr.ainvoke(state_rerr))  # type: ignore[arg-type]
+        mock_regen.assert_not_called()
+    assert out_rerr["regeneration_outcomes"][0]["status"] == "failed"
+    assert any("failed to read" in w.lower() for w in out_rerr["warnings"])
+
+    # 8. Reservation write failure prevents synthesis
+    stub_write_err = _Phase9StubProvider(responses=_run_responses())
+    ctx_werr, storage_werr, _ = _make_context(tmp_path / "write_err", provider=stub_write_err)
+    storage_werr.create_project_workspace("phase9-proj")
+    state_werr = _base_state(enable_targeted_regeneration=True, target_size=2)
+    orig_save = storage_werr.save_file
+
+    def _failing_save(
+        project_slug: str,
+        relative_path: str,
+        content: bytes | str,
+        *,
+        overwrite: bool = False,
+    ) -> Any:
+        if "regeneration_attempts/attempt_" in relative_path:
+            raise StoragePermissionError("disk full or permission denied")
+        return orig_save(project_slug, relative_path, content, overwrite=overwrite)
+
+    graph_werr = build_dataset_workflow_graph(context=ctx_werr)
+    with (
+        patch.object(storage_werr, "save_file", side_effect=_failing_save),
+        patch("app.workflows.graph.TargetedRegenerator.regenerate") as mock_regen,
+    ):
+        out_werr = asyncio.run(graph_werr.ainvoke(state_werr))  # type: ignore[arg-type]
+        mock_regen.assert_not_called()
+    assert out_werr["regeneration_outcomes"][0]["status"] == "failed"
+    assert any(
+        "failed to persist initial regeneration reservation" in w.lower()
+        for w in out_werr["warnings"]
+    )
