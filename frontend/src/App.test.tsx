@@ -242,6 +242,31 @@ describe("App Phase 1 & Phase 2 Dashboard", () => {
     expect(await screen.findByText(/Action Required: Workflow Waiting for Input/i)).toBeInTheDocument();
     expect(await screen.findByText(/Clarification needed/i)).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: /Cancel Workflow/i })).toBeInTheDocument();
+    expect(screen.queryByText(/Phase 1 Infrastructure/i)).not.toBeInTheDocument();
+
+    // Verify top-level navigation tabs and 5-step workspace stepper
+    const sysTab = screen.getByRole("tab", { name: "System & Providers" });
+    const adminTab = screen.getByRole("tab", { name: "Admin & Access" });
+    const workspaceTab = screen.getByRole("tab", { name: "Workspace" });
+
+    fireEvent.click(sysTab);
+    expect(sysTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(adminTab);
+    expect(adminTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(workspaceTab);
+    expect(workspaceTab).toHaveAttribute("aria-selected", "true");
+
+    for (const stepLabel of [
+      /Step 1\s+.*Define/i,
+      /Step 2\s+.*Sources/i,
+      /Step 3\s+.*Generate/i,
+      /Step 4\s+.*Analyze/i,
+      /Step 5\s+.*Review/i,
+    ]) {
+      const stepTab = screen.getByRole("tab", { name: stepLabel });
+      fireEvent.click(stepTab);
+      expect(stepTab).toHaveAttribute("aria-selected", "true");
+    }
   });
 
   it("creates a new project through the form", async () => {

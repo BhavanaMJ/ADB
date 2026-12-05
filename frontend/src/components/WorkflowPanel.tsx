@@ -249,9 +249,32 @@ export function WorkflowPanel({
               <p className="font-semibold text-amber-300">
                 Action Required: Workflow Waiting for Input
               </p>
-              <pre className="whitespace-pre-wrap text-[11px] text-amber-100">
-                {JSON.stringify(activeDetail.clarification_request, null, 2)}
-              </pre>
+              {activeDetail.clarification_request &&
+              typeof activeDetail.clarification_request === "object" &&
+              !Array.isArray(activeDetail.clarification_request) ? (
+                <dl className="grid grid-cols-1 gap-1.5 rounded border border-amber-500/20 bg-slate-950/60 p-2.5 text-[11px]">
+                  {Object.entries(
+                    activeDetail.clarification_request as Record<string, unknown>
+                  ).map(([key, value]) => (
+                    <div key={key} className="flex flex-col sm:flex-row sm:gap-2">
+                      <dt className="font-semibold capitalize text-amber-200 min-w-24">
+                        {key.replace(/_/g, " ")}:
+                      </dt>
+                      <dd className="text-amber-50 break-words">
+                        {typeof value === "string" ||
+                        typeof value === "number" ||
+                        typeof value === "boolean"
+                          ? String(value)
+                          : JSON.stringify(value)}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                <pre className="whitespace-pre-wrap text-[11px] text-amber-100">
+                  {JSON.stringify(activeDetail.clarification_request, null, 2)}
+                </pre>
+              )}
               <div className="flex gap-2">
                 <input
                   type="text"
